@@ -85,7 +85,7 @@ async function githubTokenRepo(enabled = true) {
   });
 }
 
-function sendGithub(event: string, payload: unknown, secret = SECRET, path = "/api/webhooks/github") {
+function sendGithub(event: string, payload: unknown, secret = SECRET, path = "/api/webhooks/github", headers: Record<string, string> = {}) {
   const body = JSON.stringify(payload);
   const signature = `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
   return request(app)
@@ -93,8 +93,13 @@ function sendGithub(event: string, payload: unknown, secret = SECRET, path = "/a
     .set("Content-Type", "application/json")
     .set("X-GitHub-Event", event)
     .set("X-Hub-Signature-256", signature)
+    .set(headers)
     .send(body);
 }
+
+// Everything console.error was called with, as one string per call.
+const logged = (spy: { mock: { calls: unknown[][] } }) =>
+  spy.mock.calls.map((args) => args.map((arg) => (arg instanceof Error ? `${arg.message} ${arg.stack}` : String(arg))).join(" "));
 
 const prEvent = (action: string, sha = "sha1") => ({
   action,
@@ -504,11 +509,44 @@ describe("POST /api/webhooks/github", () => {
     );
     const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    const res = await sendGithub("pull_request", { ...prEvent("edited"), changes: { base: { ref: { from: "main" } } } });
+    const res = await sendGithub("pull_request", { ...prEvent("edited"), changes: { base: { ref: { from: "main" } } } }, SECRET, undefined, {
+      "X-GitHub-Delivery": "d-123",
+    });
+    const lines = logged(quiet);
     quiet.mockRestore();
 
     expect(res.status).toBe(500);
     expect(res.body.outcome).toBe("failed");
+    // The delivery id and a code, never the repository path or the forge's text.
+    expect(lines.some((line) => line.includes("d-123") && line.includes("forge_502"))).toBe(true);
+    expect(lines.join("\n")).not.toMatch(/acme\/web|Bad Gateway/);
+  });
+
+  it("logs a failed read of a retargeted change without its path, and still withdraws", async () => {
+    await githubRepo();
+    vi.stubGlobal(
+      "fetch",
+      fetchStub([
+        {
+          method: "POST",
+          url: /\/app\/installations\/55\/access_tokens$/,
+          body: { token: "inst", expires_at: new Date(Date.now() + 3600_000).toISOString() },
+        },
+        { url: /\/repos\/acme\/web\/pulls\/42$/, status: 404, body: { message: "Not Found: acme/web is private" } },
+        { url: /\/pulls\/42\/reviews\?per_page=100$/, body: [] },
+      ]).fetch,
+    );
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const res = await sendGithub("pull_request", { ...prEvent("edited"), changes: { base: { ref: { from: "main" } } } }, SECRET, undefined, {
+      "X-GitHub-Delivery": "d-456",
+    });
+    const lines = logged(quiet);
+    quiet.mockRestore();
+
+    expect(res.status).toBe(202);
+    expect(lines.some((line) => line.includes("d-456") && line.includes("forge_404"))).toBe(true);
+    expect(lines.join("\n")).not.toMatch(/acme\/web|private/);
   });
 
   // A late or redelivered retarget arrives after a review already settled the

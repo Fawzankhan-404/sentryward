@@ -101,7 +101,7 @@ export async function githubWebhook(req: Request, res: Response) {
   });
   if (!repo) return res.status(202).json({ outcome: "not_enabled" });
 
-  const outcome = await handleGithubEvent(repo, event, payload);
+  const outcome = await handleGithubEvent(repo, event, payload, req.get("x-github-delivery"));
   res.status(outcome.status ?? 202).json(outcome.body);
 }
 

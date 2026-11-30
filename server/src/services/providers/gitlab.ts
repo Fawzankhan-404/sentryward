@@ -117,7 +117,7 @@ export const gitlabProvider: ProviderDefinition = {
         // outcome is returned only when there is no review to queue.
         let retarget: WebhookOutcome | undefined;
         if (attrs.action === "update" && payload.changes?.target_branch && attrs.iid) {
-          retarget = await withdrawOnRetarget(adapterFor(repo.connection), repo, attrs.iid);
+          retarget = await withdrawOnRetarget(adapterFor(repo.connection), repo, attrs.iid, header("x-gitlab-event-uuid"));
         }
         // An update only matters when it brought new commits (oldrev is set) or
         // took the MR out of draft, GitLab's equivalent of "ready for review".

@@ -166,6 +166,8 @@ export async function handleGithubEvent(
   repo: RepoWithConnection,
   event: string | undefined,
   payload: GitHubPayload,
+  // X-GitHub-Delivery, to correlate logs with the forge's delivery record.
+  deliveryId?: string,
 ): Promise<WebhookOutcome> {
   if (isPullRequestClose(event, payload)) {
     const pull = payload.pull_request!;
@@ -186,7 +188,7 @@ export async function handleGithubEvent(
   }
 
   if (isPullRequestRetarget(event, payload)) {
-    return withdrawOnRetarget(adapterFor(repo.connection), repo, payload.pull_request!.number);
+    return withdrawOnRetarget(adapterFor(repo.connection), repo, payload.pull_request!.number, deliveryId);
   }
 
   if (isPullRequestPush(event, payload)) {
@@ -359,7 +361,7 @@ export const githubProvider: ProviderDefinition = {
       if (event === "ping") return { status: 200, body: { outcome: "pong" } };
       if (!repo.enabled) return { body: { outcome: "not_enabled" } };
       if (!isGithubReviewEvent(event, payload)) return { body: { outcome: "ignored" } };
-      return handleGithubEvent(repo, event, payload);
+      return handleGithubEvent(repo, event, payload, header("x-github-delivery"));
     },
   },
 };

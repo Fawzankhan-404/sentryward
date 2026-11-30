@@ -117,7 +117,9 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   also saw the same diff start sha. A rename out of a blocked path names the
   old path in the reason. The review record no longer copies forge response
   text or database errors from a failed approval write; it gets Sentryward's
-  own explanation or the forge's status code. In the dashboard, a repository's
+  own explanation or the forge's status code. Retarget failures are logged
+  with the forge's delivery id and a failure code instead of the repository
+  path, the change number and the forge's error. In the dashboard, a repository's
   empty approval list is saved as empty (replacing the global list) instead of
   reverting to inherit, with a reset button to inherit again; the approval
   help names the bot identity each forge needs; a declined approval reads

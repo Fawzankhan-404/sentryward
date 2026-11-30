@@ -1,4 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { holdChangeLock, type HeldLock } from "../../lib/changeLock.ts";
+import { ApprovalWriteError, ForgeError } from "../../review/forge/http.ts";
 import type { ForgeAdapter, ForgePublisher } from "../../review/forge/types.ts";
 import { lastPublishedReview, sameReviewedTarget, settledApproval } from "../approvalRecord.ts";
 import type { RepoWithConnection, WebhookOutcome } from "./types.ts";
@@ -27,10 +29,16 @@ const RETARGET_BODY =
 // approval then is that review's, not one given before the retarget. This also
 // makes the handler idempotent: a repeated delivery with nothing new withdraws
 // again, which the forge reports as unchanged.
+//
+// Failures are logged with the forge's delivery id, Sentryward's own
+// repository id and a code from failureCode: never the repository path, the
+// change number or the error itself, which can carry forge response text, as
+// log readers need not have access to a private repository.
 export async function withdrawOnRetarget(
   forge: Pick<ForgePublisher, "setApproval"> & Pick<ForgeAdapter, "getChangeHead">,
   repo: RepoWithConnection,
   number: number,
+  deliveryId: string = randomUUID(),
 ): Promise<WebhookOutcome> {
   // The check and the withdrawal are one step against approval publication: a
   // review of the new target could otherwise approve and store its record
@@ -45,11 +53,11 @@ export async function withdrawOnRetarget(
   try {
     lock = await holdChangeLock("approval", repo.id, number, { timeoutMs: RETARGET_LOCK_MS, waitMs: RETARGET_LOCK_WAIT_MS });
   } catch (err) {
-    console.error("[webhook] could not lock retargeted change %s#%d", repo.fullPath, number, err);
+    console.error("[webhook] retarget: could not lock the change (delivery %s, repository %s): %s", deliveryId, repo.id, lockFailure(err));
     return { status: 500, body: { outcome: "failed" } };
   }
   try {
-    if (await settledForCurrentTarget(forge, repo, number)) return { body: { outcome: "approval_current" } };
+    if (await settledForCurrentTarget(forge, repo, number, deliveryId)) return { body: { outcome: "approval_current" } };
     try {
       // Withdrawing reads the change by project and number only; the shas are
       // not known from the delivery and not needed.
@@ -59,8 +67,7 @@ export async function withdrawOnRetarget(
       );
       return { body: { outcome: outcome.state === "withdrawn" ? "approval_withdrawn" : "ignored" } };
     } catch (err) {
-      // A constant format string: the path is forge-provided text.
-      console.error("[webhook] could not withdraw the approval on retargeted change %s#%d", repo.fullPath, number, err);
+      console.error("[webhook] retarget: could not withdraw the approval (delivery %s, repository %s): %s", deliveryId, repo.id, failureCode(err));
       return { status: 500, body: { outcome: "failed" } };
     }
   } finally {
@@ -75,6 +82,7 @@ async function settledForCurrentTarget(
   forge: Pick<ForgeAdapter, "getChangeHead">,
   repo: RepoWithConnection,
   number: number,
+  deliveryId: string,
 ): Promise<boolean> {
   try {
     const head = await forge.getChangeHead(repo.fullPath, number);
@@ -87,7 +95,21 @@ async function settledForCurrentTarget(
       settledApproval(last.publication)
     );
   } catch (err) {
-    console.error("[webhook] could not read retargeted change %s#%d; withdrawing", repo.fullPath, number, err);
+    console.error("[webhook] retarget: could not read the change, withdrawing (delivery %s, repository %s): %s", deliveryId, repo.id, failureCode(err));
     return false;
   }
+}
+
+// What a retarget failure is logged as: a fixed set of codes, so no forge text
+// reaches the log.
+function failureCode(err: unknown): string {
+  if (err instanceof ApprovalWriteError) return "approval_write";
+  if (err instanceof ForgeError) return err.status > 0 ? `forge_${err.status}` : "forge_unreachable";
+  return "unexpected";
+}
+
+// A lock not taken in time (lock_timeout, SQLSTATE 55P03) or any other
+// database failure.
+function lockFailure(err: unknown): string {
+  return /55P03|lock timeout/i.test(err instanceof Error ? err.message : "") ? "lock_timeout" : "lock_unavailable";
 }
