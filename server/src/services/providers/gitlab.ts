@@ -1,12 +1,13 @@
 import { HttpError } from "../../lib/httpError.ts";
 import { once } from "../../lib/once.ts";
-import { parseJson, parseReviewCommand, REVIEW_COMMAND, safeEqual } from "../../lib/webhook.ts";
+import { parseJson, parseReviewCommand, REMEMBER_COMMAND, REVIEW_COMMAND, safeEqual } from "../../lib/webhook.ts";
 import type { ForgeConnection } from "../../generated/prisma/client.ts";
 import { GitLabAdapter } from "../../review/forge/gitlab.ts";
 import { gitlabConnectSchema } from "../../schemas/connections.schema.ts";
 import { gitlabAccessToken, gitlabOAuthConfigured } from "../gitlabOAuth.ts";
 import { cancelQueuedForClosedChange, enqueue, enqueueFromWebhook } from "../../worker/queue.ts";
 import { recordChangeState, recordChangeStateQuietly } from "../backlog.ts";
+import { recordRememberRequest } from "../rememberRequests.ts";
 import { recordReviewComment } from "../reviewComments.ts";
 import { recordThreadReply } from "../threadReplies.ts";
 import { withdrawOnRetarget } from "./retarget.ts";
@@ -139,21 +140,48 @@ export const gitlabProvider: ProviderDefinition = {
         return { body: result.queued ? { outcome: "queued", reviewId: result.job.id } : { outcome: result.reason } };
       }
 
-      if (event === "Note Hook" && attrs.noteable_type === "MergeRequest" && REVIEW_COMMAND.test(attrs.note ?? "")) {
+      // A review command, a remember command, or both, in a note on the MR or
+      // on a diff line. A remember command is a request to the bot, so a diff
+      // note carrying one is neither rule evidence nor a question about a
+      // finding: the diff note handlers below never see it.
+      const note = attrs.note ?? "";
+      const review = REVIEW_COMMAND.test(note);
+      const remember = REMEMBER_COMMAND.test(note);
+      if (event === "Note Hook" && attrs.noteable_type === "MergeRequest" && (review || remember)) {
         const mr = payload.merge_request;
-        if (!mr || !payload.user) return { body: { outcome: "ignored" } };
-        // GitLab's note payload does not say what the author may do; ask.
-        const level = await adapterFor(repo.connection).memberAccessLevel(repo.externalId, payload.user.id);
-        if (level < DEVELOPER) return { body: { outcome: "not_allowed" } };
+        const user = payload.user;
+        if (!mr || !user) return { body: { outcome: "ignored" } };
+        const forge = adapterFor(repo.connection);
+        // GitLab's note payload does not say what the author may do; ask, once.
+        const allowed = once(async () => (await forge.memberAccessLevel(repo.externalId, user.id)) >= DEVELOPER);
+        let remembered: WebhookOutcome | undefined;
+        if (remember && attrs.id) {
+          remembered = await recordRememberRequest({
+            repo,
+            number: mr.iid,
+            commentId: String(attrs.id),
+            // A note on the MR itself is answered with a note of its own.
+            threadId: attrs.type === "DiffNote" ? attrs.discussion_id : undefined,
+            file: attrs.position?.new_path ?? attrs.position?.old_path,
+            actor: user.username,
+            body: note,
+            // Both connection kinds may post as the connected person, so the
+            // login cannot tell the bot apart; its markers do.
+            isSelf: false,
+            allowed,
+          });
+        }
+        if (!review) return remembered ?? { body: { outcome: "ignored" } };
+        if (!(await allowed())) return { body: { outcome: "not_allowed" } };
         const job = await enqueue({
           repositoryId: repo.id,
           number: mr.iid,
           headSha: mr.last_commit.id,
           trigger: "comment",
-          actor: payload.user.username,
-          ...parseReviewCommand(attrs.note ?? ""),
+          actor: user.username,
+          ...parseReviewCommand(note),
         });
-        return { body: { outcome: "queued", reviewId: job.id } };
+        return { body: { outcome: "queued", reviewId: job.id, ...(remembered ? { remember: remembered.body.outcome } : {}) } };
       }
 
       // A note on a diff thread. The thread's own first note arrives here too;

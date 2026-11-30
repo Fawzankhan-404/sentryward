@@ -24,6 +24,21 @@ export function parseReviewCommand(body: string): { focus: string | null; deep: 
   return { focus: normalizeFocus(REVIEW_FOCUS.exec(body)?.[1]), deep: REVIEW_DEEP.test(body) };
 }
 
+// "/sentryward remember <convention>" at the start of any line of a comment,
+// on the change or on a diff line. Not "rememberx".
+export const REMEMBER_COMMAND = /^\/sentryward\s+remember\b/im;
+// Same cap as a rule's description (review/config/schema.ts ruleSchema).
+export const MAX_REMEMBER_CHARS = 1000;
+
+// What follows the command: the rest of its line and every line after it, as a
+// convention can take a few lines to state. Null when the comment has no
+// command; "" when it has nothing after it, so the bot can answer with usage.
+export function parseRememberCommand(body: string): string | null {
+  const match = REMEMBER_COMMAND.exec(body);
+  if (!match) return null;
+  return body.slice(match.index + match[0].length).trim().slice(0, MAX_REMEMBER_CHARS).trim();
+}
+
 // "/sentryward ignore <reason> [note]" at the start of any line of a reply on a
 // finding's thread; the rest of that line is the note.
 const IGNORE_COMMAND = /^\/sentryward\s+ignore\b[ \t]*(\S*)[ \t]*(.*)$/im;

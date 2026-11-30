@@ -334,6 +334,21 @@ export async function pruneRuleHistory(
     }
     if (rows.length < batchSize) break;
   }
+  // "/sentryward remember" requests hold a person's words too, so they go with
+  // the comments and count with them. A running one is left to finish; the
+  // next pass takes it.
+  const requestWhere: Prisma.RememberRequestWhereInput = {
+    createdAt: { lt: cutoff },
+    status: { not: "running" },
+    ...(workspaceIds ? { repository: { connection: { workspaceId: { in: workspaceIds } } } } : {}),
+  };
+  for (;;) {
+    const rows = await prisma.rememberRequest.findMany({ where: requestWhere, select: { id: true }, take: batchSize });
+    if (rows.length) {
+      comments += (await prisma.rememberRequest.deleteMany({ where: { id: { in: rows.map((row) => row.id) } } })).count;
+    }
+    if (rows.length < batchSize) break;
+  }
   const scope = workspaceIds ? Prisma.sql`AND workspace_id = ANY(${workspaceIds}::uuid[])` : Prisma.empty;
   // Each excerpt by its source's time: a new suggestion may quote a comment or
   // dismissal already near the cutoff. One stored without `at` falls back to

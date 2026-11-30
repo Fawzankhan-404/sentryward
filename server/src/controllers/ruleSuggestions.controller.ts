@@ -24,6 +24,7 @@ const RUN_COOLDOWN_MS = 60 * 60 * 1000;
 const suggestionSelect = {
   id: true,
   status: true,
+  source: true,
   rule: true,
   rationale: true,
   evidence: true,
@@ -101,25 +102,32 @@ export async function getRuleSuggestionSettings(req: Request, res: Response) {
 }
 
 // Drops the review comment excerpts (people's words) from the workspace's
-// suggestions, or only from those listed. Dismissal excerpts stay with the
+// suggestions, or only from those listed, and with `requests` the text of
+// "/sentryward remember" commands too. Dismissal excerpts stay with the
 // findings they quote. Excerpts name no author, so a suggestion loses all its
 // comment excerpts, not only one reviewer's. The rows are locked in id order
 // first, as retention's excerpt trim does: two bulk UPDATEs locking the same
 // rows in different orders would deadlock.
-async function stripCommentExcerpts(tx: Prisma.TransactionClient, workspaceId: string, suggestionIds?: string[]) {
+async function stripCommentExcerpts(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  suggestionIds?: string[],
+  { requests = false }: { requests?: boolean } = {},
+) {
   const scope = suggestionIds ? Prisma.sql`AND id = ANY(${suggestionIds}::uuid[])` : Prisma.empty;
+  const kinds = requests ? ["comment", "request"] : ["comment"];
   const locked = await tx.$queryRaw<{ id: string }[]>`
     SELECT id FROM rule_suggestions
     WHERE workspace_id = ${workspaceId}::uuid
       AND jsonb_typeof(evidence->'excerpts') = 'array'
-      AND EXISTS (SELECT 1 FROM jsonb_array_elements(evidence->'excerpts') e WHERE e->>'kind' = 'comment')
+      AND EXISTS (SELECT 1 FROM jsonb_array_elements(evidence->'excerpts') e WHERE e->>'kind' = ANY(${kinds}::text[]))
       ${scope}
     ORDER BY id FOR UPDATE
   `;
   if (!locked.length) return;
   await tx.$executeRaw`
     UPDATE rule_suggestions SET evidence = jsonb_set(evidence, '{excerpts}', COALESCE(
-      (SELECT jsonb_agg(e) FROM jsonb_array_elements(evidence->'excerpts') e WHERE e->>'kind' IS DISTINCT FROM 'comment'),
+      (SELECT jsonb_agg(e) FROM jsonb_array_elements(evidence->'excerpts') e WHERE NOT (COALESCE(e->>'kind', '') = ANY(${kinds}::text[]))),
       '[]'::jsonb
     ))
     WHERE id = ANY(${locked.map((row) => row.id)}::uuid[])
@@ -144,11 +152,13 @@ export async function stripRepositoryEvidence(
   workspaceId: string,
   repo: { id: string; host: string; fullPath: string },
 ) {
-  const [comments, findings] = [
+  const [comments, findings, requests] = [
     await tx.reviewComment.findMany({ where: { repositoryId: repo.id, suggestionId: { not: null } }, select: { id: true, suggestionId: true } }),
     await tx.finding.findMany({ where: { repositoryId: repo.id, suggestionId: { not: null } }, select: { id: true, suggestionId: true } }),
+    // A suggestion drafted from a "/sentryward remember" here quotes it too.
+    await tx.rememberRequest.findMany({ where: { repositoryId: repo.id, suggestionId: { not: null } }, select: { suggestionId: true } }),
   ];
-  const suggestionIds = [...new Set([...comments, ...findings].map((row) => row.suggestionId!))];
+  const suggestionIds = [...new Set([...comments, ...findings, ...requests].map((row) => row.suggestionId!))];
   if (!suggestionIds.length) return;
   const rows = await tx.$queryRaw<{ id: string; evidence: unknown }[]>`
     SELECT id, evidence FROM rule_suggestions WHERE id = ANY(${suggestionIds}::uuid[]) ORDER BY id FOR UPDATE
@@ -201,7 +211,11 @@ export async function saveRuleSuggestionSettings(req: Request, res: Response) {
     const inWorkspace = { repository: { connection: { workspaceId } } };
     if (!enabled) {
       await tx.reviewComment.deleteMany({ where: inWorkspace });
-      await stripCommentExcerpts(tx, workspaceId);
+      // Remember requests waiting or done hold people's words as well. One the
+      // worker is running checks this row again before saving (runRemember.ts)
+      // and is deleted by retention later.
+      await tx.rememberRequest.deleteMany({ where: { ...inWorkspace, status: { not: "running" } } });
+      await stripCommentExcerpts(tx, workspaceId, undefined, { requests: true });
     } else if (excludedReviewers.length) {
       // An excluded reviewer's comments are not kept, including those already
       // stored, nor the excerpts of suggestions that cited them.

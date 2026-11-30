@@ -1980,7 +1980,8 @@ admins turn it on under **Workspace → Rule suggestions**; it is off by default
 - **What it reads:** comments people with push access leave on changed lines
   (GitHub review comments, GitLab diff notes, received through the webhooks
   Sentryward already uses), and findings dismissed as a false positive or
-  intentional, with their notes. Comments from bots, `/sentryward` commands,
+  intentional, with their notes. Comments from bots, `/sentryward` commands
+  (see [`/sentryward remember`](#sentryward-remember) for asking directly),
   replies in Sentryward's own threads, very short remarks and reviewers on the
   **Reviewers not to learn from** list are not kept. Comments are stored only
   while the feature is on.
@@ -2009,6 +2010,35 @@ admins turn it on under **Workspace → Rule suggestions**; it is off by default
 
 Dismissals only help when their note states a convention: a rule adds a check,
 it cannot silence a finding.
+
+#### `/sentryward remember`
+
+While rule suggestions are on, anyone who can push (as for
+`/sentryward review`) can ask for a rule directly by commenting on a PR/MR, on
+the change or on a diff line:
+
+```text
+/sentryward remember Never call the database from a controller; go through a repository.
+```
+
+- Everything after the command is the request, over several lines if needed,
+  up to 1000 characters. It is not stored as review-comment evidence.
+- The worker drafts **one** rule from it with the workspace's review model,
+  under its privacy restrictions (audit log purpose `rule_suggest`), and adds it
+  as a pending suggestion for the repository it was asked on. Approving works as
+  for any suggestion, and the rule can be edited first. The model may decline a
+  request that is not an enforceable code convention, only asks to silence
+  findings, or repeats an existing rule. A rule an admin already discarded is
+  declined too. A clashing id gets a `-2`, `-3`... suffix, and a pattern RE2
+  rejects is dropped.
+- Sentryward answers in the diff thread, or with a comment of its own for a
+  comment on the change, naming the drafted rule or why none was drafted. With
+  suggestions off it only says so. People without push access get no answer.
+- Limits: 5 requests per change a day, and 20 command suggestions pending per
+  workspace.
+- The request text is deleted with the stored review comments: past the
+  retention cutoff, and when suggestions are turned off (which also strips it
+  from suggestions, as comment excerpts are).
 
 ### Static analysis findings
 

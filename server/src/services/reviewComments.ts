@@ -1,7 +1,7 @@
 import { Prisma } from "../generated/prisma/client.ts";
 import { prisma } from "../lib/prisma.ts";
 import { ForgeError } from "../review/forge/http.ts";
-import { REVIEW_COMMAND } from "../lib/webhook.ts";
+import { REMEMBER_COMMAND, REVIEW_COMMAND } from "../lib/webhook.ts";
 import { markersIn, REPLY_MARKER } from "../review/core/markers.ts";
 import type { ThreadRoot } from "../review/forge/types.ts";
 import { ruleHistoryCutoff } from "../worker/retention.ts";
@@ -125,7 +125,9 @@ async function record(input: ReviewCommentInput): Promise<ReviewCommentOutcome> 
   // an outdated or removed-line one (no line) teaches nothing a rule could hold.
   const line = input.line;
   if (!author || !input.file || line == null || input.isSelf || author.endsWith("[bot]")) return "skipped";
-  if (text.length < MIN_COMMENT_CHARS || REVIEW_COMMAND.test(text)) return "skipped";
+  // A command is a request to the bot, and a remember command reaches the
+  // suggestions on its own (rememberRequests.ts).
+  if (text.length < MIN_COMMENT_CHARS || REVIEW_COMMAND.test(text) || REMEMBER_COMMAND.test(text)) return "skipped";
   // Anything Sentryward posts carries a marker; a person quoting one is rare
   // enough to lose.
   if (text.includes(REPLY_MARKER) || markersIn(text).length > 0) return "skipped";

@@ -268,8 +268,10 @@ export interface StoredEvidence {
   changes: number;
   // `at` (ISO) is the source's time; excerpts stored before it existed lack it,
   // as they lack `repositoryId`.
+  // "request": the text of a "/sentryward remember" command
+  // (worker/runRemember.ts), trimmed by retention like a comment.
   excerpts: {
-    kind: EvidenceItem["kind"];
+    kind: EvidenceItem["kind"] | "request";
     repositoryId?: string;
     repository: string;
     number: number;

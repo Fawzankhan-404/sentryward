@@ -451,6 +451,7 @@ model Repository {
   postedFindings PostedFinding[]
   findings       Finding[]
   threadReplies  ThreadReply[]
+  rememberRequests RememberRequest[]
   backlogItems   BacklogItem[]
   changeStates   ChangeState[]
   reviewComments ReviewComment[]
@@ -849,6 +850,15 @@ enum RuleSuggestionStatus {
   @@map("rule_suggestion_status")
 }
 
+// Where a suggestion came from: the weekly run over review history, or a
+// "/sentryward remember" comment (worker/runRemember.ts).
+enum RuleSuggestionSource {
+  history
+  command
+
+  @@map("rule_suggestion_source")
+}
+
 // A team rule drafted from review history, waiting for an admin. Nothing
 // reaches a config layer until it is approved (controllers/ruleSuggestions.controller.ts).
 model RuleSuggestion {
@@ -858,6 +868,7 @@ model RuleSuggestion {
   // the workspace's global settings.
   repositoryId  String?              @map("repository_id") @db.Uuid
   status        RuleSuggestionStatus @default(pending)
+  source        RuleSuggestionSource @default(history)
   // A ruleSchema value (review/config/schema.ts).
   rule          Json
   rationale     String
@@ -875,9 +886,59 @@ model RuleSuggestion {
   repository Repository?     @relation(fields: [repositoryId], references: [id], onDelete: SetNull)
   findings   Finding[]
   comments   ReviewComment[]
+  requests   RememberRequest[]
 
   @@index([workspaceId, status, createdAt])
   @@map("rule_suggestions")
+}
+
+enum RememberRequestStatus {
+  queued
+  running
+  done
+  skipped
+  failed
+
+  @@map("remember_request_status")
+}
+
+// A "/sentryward remember <convention>" comment, queued by the webhook and
+// drafted into a rule suggestion by the worker (worker/runRemember.ts). One
+// row per forge comment, so a redelivered webhook queues nothing new.
+model RememberRequest {
+  id           String                @id @default(uuid()) @db.Uuid
+  repositoryId String                @map("repository_id") @db.Uuid
+  number       Int
+  commentId    String                @map("comment_id")
+  // GitHub: the thread's root comment id. GitLab: the discussion id. Null for
+  // a comment on the change itself, answered with a comment of its own.
+  threadId     String?               @map("thread_id")
+  file         String?
+  actor        String
+  // What follows the command, as written: untrusted, only ever sent to a
+  // model as data. Deleted by retention like review comments.
+  text         String
+  status       RememberRequestStatus @default(queued)
+  // drafted, turned_off, declined, blocked or limited, once decided.
+  outcome      String?
+  // Shown in the reply when nothing was drafted.
+  reason       String?
+  suggestionId String?               @map("suggestion_id") @db.Uuid
+  replyId      String?               @map("reply_id")
+  error        String?
+  attempts     Int                   @default(0)
+  lockedAt     DateTime?             @map("locked_at") @db.Timestamptz
+  finishedAt   DateTime?             @map("finished_at") @db.Timestamptz
+  createdAt    DateTime              @default(now()) @map("created_at") @db.Timestamptz
+
+  repository Repository      @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  suggestion RuleSuggestion? @relation(fields: [suggestionId], references: [id], onDelete: SetNull)
+
+  @@unique([repositoryId, commentId])
+  @@index([repositoryId, number, createdAt])
+  @@index([status, createdAt])
+  @@index([suggestionId])
+  @@map("remember_requests")
 }
 
 model LlmCredential {

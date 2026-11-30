@@ -8,7 +8,8 @@ import { api } from "@/lib/api"
 export type SuggestionStatus = "pending" | "approved" | "discarded"
 
 export interface SuggestionExcerpt {
-  kind: "dismissal" | "comment"
+  // "request": the text of a "/sentryward remember" command.
+  kind: "dismissal" | "comment" | "request"
   repositoryId?: string
   repository: string
   number: number
@@ -18,9 +19,13 @@ export interface SuggestionExcerpt {
   at?: string
 }
 
+// "history": the weekly run; "command": a "/sentryward remember" comment.
+export type SuggestionSource = "history" | "command"
+
 export interface RuleSuggestion {
   id: string
   status: SuggestionStatus
+  source: SuggestionSource
   rule: Rule
   rationale: string
   evidence: {

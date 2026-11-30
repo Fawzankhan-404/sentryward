@@ -198,8 +198,28 @@ function rulesIn(settings: unknown): KnownRule[] {
   );
 }
 
+// The model a workspace's suggestions are drafted with: its own model
+// settings, as its global config resolves them, since a suggestion belongs to
+// no repository's run. Checked against the privacy policy first; "blocked"
+// when the policy refuses the primary model. Shared with worker/runRemember.ts.
+export async function workspaceSuggestModel(
+  workspaceId: string,
+  reviewSettings: unknown,
+  policy: EffectivePolicy,
+  deps: Pick<RuleSuggestionDeps, "credentialsFor" | "resolveHost">,
+) {
+  const config = resolveDashboardLayers({ globalSettings: reviewSettings, followGlobal: true }).config;
+  const model = modelChain(config.llm, "review")[0]!;
+  const llm = resolveLlm(config, [model], await deps.credentialsFor(workspaceId));
+  const guard = await guardModels(policy, [model, ...llm.fallbackModels], llm.endpoint, llm.baseUrls, deps.resolveHost);
+  const refused = guard.rejected.get(model);
+  if (refused) return { blocked: refused.message };
+  const fallbackModels = llm.fallbackModels.filter((fallback) => !guard.rejected.has(fallback));
+  return { config, llm, guard, fallbackModels };
+}
+
 // Takes a client so the save can read the rules again inside its transaction.
-async function knownRules(db: Prisma.TransactionClient, workspaceId: string, globalSettings: unknown) {
+export async function knownRules(db: Prisma.TransactionClient, workspaceId: string, globalSettings: unknown) {
   const [repos, pending, discarded] = await Promise.all([
     db.repository.findMany({ where: { connection: { workspaceId } }, select: { settings: true, directories: true } }),
     db.ruleSuggestion.findMany({ where: { workspaceId, status: "pending" }, select: { rule: true } }),
@@ -249,18 +269,12 @@ export async function suggestForWorkspace(workspaceId: string, token: string, no
   const evidence = preselect(await loadEvidence(workspaceId, workspace.ruleSuggestionsExcludedReviewers, since), minEvidence);
   if (!evidence.length) return { workspaceId, outcome: "not_enough_history" };
 
-  // The workspace's own model settings, as its global config resolves them:
-  // the run belongs to no repository.
-  const config = resolveDashboardLayers({ globalSettings: workspace.reviewSettings, followGlobal: true }).config;
-  const model = modelChain(config.llm, "review")[0]!;
-  const llm = resolveLlm(config, [model], await deps.credentialsFor(workspaceId));
-  const guard = await guardModels(policy, [model, ...llm.fallbackModels], llm.endpoint, llm.baseUrls, deps.resolveHost);
-  const refused = guard.rejected.get(model);
-  if (refused) {
-    console.log("[worker] rule suggestions for workspace %s blocked by its privacy policy: %s", workspaceId, refused.message);
-    return { workspaceId, outcome: "blocked", reason: refused.message };
+  const setup = await workspaceSuggestModel(workspaceId, workspace.reviewSettings, policy, deps);
+  if ("blocked" in setup) {
+    console.log("[worker] rule suggestions for workspace %s blocked by its privacy policy: %s", workspaceId, setup.blocked);
+    return { workspaceId, outcome: "blocked", reason: setup.blocked };
   }
-  const fallbackModels = llm.fallbackModels.filter((fallback) => !guard.rejected.has(fallback));
+  const { config, llm, guard, fallbackModels } = setup;
   const known = await knownRules(prisma, workspaceId, workspace.reviewSettings);
 
   // Suggestions may have been turned off since the claim, and the stored
