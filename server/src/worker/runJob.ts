@@ -10,7 +10,7 @@ import { priceUsage } from "../review/core/pricing/pricing.ts";
 import type { ContextSource } from "../review/context/gather.ts";
 import { cacheKey, cached, forgeCache, type ForgeCache } from "../review/forge/cache.ts";
 import { ForgeError } from "../review/forge/http.ts";
-import type { CommitStatus } from "../review/forge/types.ts";
+import type { ChangeHead, CommitStatus, ForgeAdapter, ForgePublisher } from "../review/forge/types.ts";
 import { searchTerms } from "../review/forge/issues.ts";
 import {
   abortableGenerate,
@@ -30,7 +30,7 @@ import {
 import type { WalkthroughIssues } from "../review/llm/walkthrough.ts";
 import { runReview } from "../review/pipeline.ts";
 import { verifies } from "../review/validate/verify.ts";
-import { publishes, publishReview, resolvesThreads } from "../review/publish/publisher.ts";
+import { publishes, publishReview, resolvesThreads, type Publication } from "../review/publish/publisher.ts";
 import { pendingStatus } from "../review/publish/status.ts";
 import { summarize } from "../review/render/json.ts";
 import { cancelledMarkdown, progressMarkdown } from "../review/render/progress.ts";
@@ -48,11 +48,13 @@ import { guardModels, policyFor, type EffectivePolicy } from "../services/privac
 import type { Resolve } from "../lib/hostSafety.ts";
 import { priceOverridesFor } from "../services/modelPrices.ts";
 import { probeModel } from "../services/llmProbe.ts";
+import { withdrawStaleApproval } from "./staleApproval.ts";
 import { prepareCapabilities, type Probe } from "./capabilities.ts";
 import { CLOSE_CHECK_INTERVAL_MS, watchForClose } from "./closeWatch.ts";
 import { resolveLlm, type LlmCredentials } from "./llmEndpoint.ts";
 import { pushBurst } from "./burst.ts";
 import { incrementFor } from "./incremental.ts";
+import { holdChangeLock, type HeldLock } from "../lib/changeLock.ts";
 import { progressRecorder, reviewSteps, type ProgressRecorder, type WriteProgress } from "./progress.ts";
 import {
   ACCESS_LOST_REASON,
@@ -96,6 +98,62 @@ export interface RunJobDeps {
   resolveHost?: Resolve;
   // Where the dashboard's progress is written; absent means the job row.
   recordProgress?: WriteProgress;
+  // How long to wait, one entry per retry, for the forge to diff a push it
+  // already shows (GitLab, ChangeSet.liveHeadSha); absent means no waiting.
+  diffWaitMs?: number[];
+  // How long a run may hold the approval lock; defaults to APPROVAL_LOCK_MS.
+  approvalLockMs?: number;
+}
+
+// Bounds how long a run holds the change's approval lock (the approval write
+// and storing the job); past it the lock is let go rather than block webhooks.
+const APPROVAL_LOCK_MS = 120_000;
+// A skipped run's withdrawal waits this long for the lock (a run storing its
+// approval, or a retarget webhook), then gives up: whoever holds it is
+// deciding the approval right then.
+const SKIP_APPROVAL_LOCK_WAIT_MS = 30_000;
+const SKIP_APPROVAL_LOCK_MS = 60_000;
+
+const LOCK_LOST_REASON = "The change moved while the approval was being given, after the approval lock ran out";
+
+// An approval this run gave (or found standing) while it may no longer have
+// held the approval lock: kept only when the forge still shows the diff it
+// reviewed, otherwise withdrawn, and the publication updated to say so.
+async function recheckApproval(
+  forge: Pick<ForgeAdapter, "getChangeHead"> & Pick<ForgePublisher, "setApproval">,
+  project: string,
+  number: number,
+  changeSet: ChangeSet,
+  publication: Publication,
+): Promise<void> {
+  const approval = publication.approval;
+  if (approval?.action !== "approve" || (approval.state !== "approved" && approval.state !== "unchanged")) return;
+  const head = await forge.getChangeHead(project, number).catch(() => undefined);
+  if (head && head.liveHeadSha === undefined && stillAsSeen(head, changeSet)) return;
+  try {
+    const outcome = await forge.setApproval(changeSet.forgeRef, {
+      action: "withdraw",
+      approvalsOnly: true,
+      body: "Sentryward withdrew this approval: the change moved while it was being given. Rerun the review to decide on an approval.",
+    });
+    publication.approval = { action: "withdraw", state: outcome.state, reasons: [LOCK_LOST_REASON] };
+  } catch (err) {
+    console.error(`[worker] could not withdraw an approval given after its lock ran out`, err);
+    publication.approval = { action: "withdraw", state: "failed", reasons: [LOCK_LOST_REASON] };
+    publication.errors.push("Approval failed: the approval could not be checked again after its lock ran out");
+  }
+}
+
+// Whether the forge still shows the change as `changeSet` saw it: the same
+// source head (the live one, when GitLab has not diffed it yet), base commit,
+// target branch and, on GitLab, diff start sha.
+function stillAsSeen(head: ChangeHead, changeSet: ChangeSet): boolean {
+  return (
+    (head.liveHeadSha ?? head.headSha) === (changeSet.liveHeadSha ?? changeSet.forgeRef.headSha) &&
+    head.baseSha === changeSet.forgeRef.baseSha &&
+    head.baseRef === changeSet.baseRef &&
+    (head.startSha === undefined || head.startSha === changeSet.forgeRef.startSha)
+  );
 }
 
 const defaultDeps: RunJobDeps = {
@@ -104,6 +162,7 @@ const defaultDeps: RunJobDeps = {
   generateFor: createGenerate,
   credentialsFor: llmCredentialsFor,
   cache: forgeCache,
+  diffWaitMs: [2000, 5000, 10000],
 };
 
 // Pure trigger decisions, kept with the skip filters so the API's trigger
@@ -283,6 +342,15 @@ async function runClaimedJob(job: ReviewJob, deps: RunJobDeps, progress: Progres
     throw new Error(CREDENTIALS_REJECTED_REASON);
   }
   if (repo.connection.credentialsRejectedAt) await recordCredentials(repo.connection, true);
+  // The job a push queued can start before GitLab has diffed that push, and
+  // would then review the previous diff. A short wait usually gets the new
+  // one; if not, the review goes ahead and the lag holds back the approval
+  // (publish/approve.ts approvalHoldReasons).
+  for (const wait of deps.diffWaitMs ?? []) {
+    if (changeSet.liveHeadSha === undefined) break;
+    await new Promise((resolve) => setTimeout(resolve, wait));
+    changeSet = await forge.getChange(repo.fullPath, job.number, cacheFor(savedDisablesCache));
+  }
   // Stored now, not with the result, so a run that is skipped, cancelled or
   // fails from here on can still be found by the change's title.
   await recordTitle(job.id, changeSet.title, changeSet.authorId);
@@ -327,6 +395,20 @@ async function runClaimedJob(job: ReviewJob, deps: RunJobDeps, progress: Progres
       : undefined;
   const skip = skipReason(job, config, changeSet, burst);
   if (skip) {
+    // An earlier approval must not carry over to commits this run will not
+    // review. A trial posts nothing, so it touches no approval either.
+    if (!job.trial) {
+      await withdrawStaleApproval(forge, job, config, changeSet, skip, {
+        hold: () =>
+          holdChangeLock("approval", repo.id, job.number, { timeoutMs: SKIP_APPROVAL_LOCK_MS, waitMs: SKIP_APPROVAL_LOCK_WAIT_MS }),
+        // A run cancelled or overtaken while it waited speaks for nothing,
+        // and a change that moved is a newer push's (its own job decides) or
+        // a retarget's (its webhook withdraws).
+        current: async () =>
+          (await claimState(job.id, job.attempts)) === "owned" &&
+          stillAsSeen(await forge.getChangeHead(repo.fullPath, job.number), changeSet),
+      });
+    }
     const finishSkipped = () =>
       complete(job.id, job.attempts, {
         status: "skipped",
@@ -658,73 +740,99 @@ async function runClaimedJob(job: ReviewJob, deps: RunJobDeps, progress: Progres
 
   let publication = null;
   let threadOutcome: ThreadOutcome | null = null;
-  if (publishing) {
-    const already = await prisma.postedFinding.findMany({
-      where: { repositoryId: repo.id, number: job.number },
-      select: { fingerprint: true },
-    });
-    // The same transitions syncFindings writes after the job is stored, plus
-    // thread updates an earlier run could not make.
-    const threads = threadOperations(findings, findingTransitions(findings, result));
-    progress.set({ stage: "publishing" });
-    publication = await publishReview({
-      publisher: forge,
-      changeSet,
-      result,
-      config,
-      postedFingerprints: new Set(already.map((row) => row.fingerprint)),
-      resolvedFingerprints: threads.resolve,
-      reopenedFingerprints: threads.reopen,
-      targetUrl,
-      // A cancel can land while publishing; the watch is stopped by now, so
-      // the claim is checked before each step instead.
-      proceed: ownsClaim,
-    });
-    if (publication.summaryCommentId) summaryPosted = true;
-    // Like the lifecycle: the summary was rendered with it, so a re-render
-    // from the stored result must hold back the same findings.
-    if (publication.heldBack) result = { ...result, heldBack: publication.heldBack };
-    if (resolvesThreads(config)) {
-      threadOutcome = { attempted: [...threads.resolve, ...threads.reopen], failed: publication.threadsFailed ?? [] };
-    }
-    if (publication.inlinePosted.length) {
-      await prisma.postedFinding.createMany({
-        data: publication.inlinePosted.map((posted) => ({
-          repositoryId: repo.id,
-          number: job.number,
-          fingerprint: posted.fingerprint,
-          forgeCommentId: posted.forgeCommentId,
-        })),
-        skipDuplicates: true,
+  // Held from the approval write until the job is stored, so a retarget
+  // webhook sees either no approval from this run or its record
+  // (services/providers/retarget.ts). Released in the finally below.
+  let approvalLock: HeldLock | undefined;
+  let stored = false;
+  try {
+    if (publishing) {
+      const already = await prisma.postedFinding.findMany({
+        where: { repositoryId: repo.id, number: job.number },
+        select: { fingerprint: true },
       });
+      // The same transitions syncFindings writes after the job is stored, plus
+      // thread updates an earlier run could not make.
+      const threads = threadOperations(findings, findingTransitions(findings, result));
+      progress.set({ stage: "publishing" });
+      publication = await publishReview({
+        publisher: forge,
+        changeSet,
+        result,
+        config,
+        postedFingerprints: new Set(already.map((row) => row.fingerprint)),
+        resolvedFingerprints: threads.resolve,
+        reopenedFingerprints: threads.reopen,
+        targetUrl,
+        // A cancel can land while publishing; the watch is stopped by now, so
+        // the claim is checked before each step instead.
+        proceed: ownsClaim,
+        beforeApproval: async () => {
+          approvalLock = await holdChangeLock("approval", repo.id, job.number, { timeoutMs: deps.approvalLockMs ?? APPROVAL_LOCK_MS });
+        },
+      });
+      if (publication.summaryCommentId) summaryPosted = true;
+      // Like the lifecycle: the summary was rendered with it, so a re-render
+      // from the stored result must hold back the same findings.
+      if (publication.heldBack) result = { ...result, heldBack: publication.heldBack };
+      if (resolvesThreads(config)) {
+        threadOutcome = { attempted: [...threads.resolve, ...threads.reopen], failed: publication.threadsFailed ?? [] };
+      }
+      if (publication.inlinePosted.length) {
+        await prisma.postedFinding.createMany({
+          data: publication.inlinePosted.map((posted) => ({
+            repositoryId: repo.id,
+            number: job.number,
+            fingerprint: posted.fingerprint,
+            forgeCommentId: posted.forgeCommentId,
+          })),
+          skipDuplicates: true,
+        });
+      }
+      // The comments that did go up are recorded above so a later run does not
+      // repost them; the job itself keeps the cancel, and findings are not synced.
+      if (publication.stopped) {
+        await cancel(true);
+        return;
+      }
     }
-    // The comments that did go up are recorded above so a later run does not
-    // repost them; the job itself keeps the cancel, and findings are not synced.
-    if (publication.stopped) {
-      await cancel(true);
-      return;
-    }
-  }
 
-  // A review that ran but could not be fully published is partial: the result
-  // stands, and the job says what did not reach the forge.
-  const errors = [...result.errors, ...(publication?.errors ?? [])];
-  const status = result.status === "completed" && publication?.errors.length ? "partial" : result.status;
-  // recordProgress only writes running jobs, so a stage still queued behind
-  // an earlier write (publishing, after a quick publish) would be dropped
-  // once the job is stored. Waiting here lets the last stage reach the row.
-  await progress.flush();
-  const stored = await complete(job.id, job.attempts, {
-    status,
-    verdict: result.verdict.verdict,
-    result,
-    summary: summarize(result),
-    publication,
-    resolvedConfig,
-    error: errors.length ? errors.join("\n") : null,
-    headSha: ref.headSha,
-    baseSha: ref.baseSha,
-  });
+    // The hold ran out before the job could be stored: a retarget webhook may
+    // have read the change and the record meanwhile, and decided without this
+    // run's approval. The lock is taken again and the approval checked against
+    // the change as it stands, so the record stored below is true of it.
+    if (approvalLock && !approvalLock.held()) {
+      console.error(`[worker] approval lock for job ${job.id} ran out before the job was stored; checking the approval again`);
+      await approvalLock.release();
+      approvalLock = await holdChangeLock("approval", repo.id, job.number, { timeoutMs: deps.approvalLockMs ?? APPROVAL_LOCK_MS }).catch((err: unknown) => {
+        console.error(`[worker] could not lock the approval for job ${job.id} again`, err);
+        return undefined;
+      });
+      if (publication) await recheckApproval(forge, repo.fullPath, job.number, changeSet, publication);
+    }
+
+    // A review that ran but could not be fully published is partial: the result
+    // stands, and the job says what did not reach the forge.
+    const errors = [...result.errors, ...(publication?.errors ?? [])];
+    const status = result.status === "completed" && publication?.errors.length ? "partial" : result.status;
+    // recordProgress only writes running jobs, so a stage still queued behind
+    // an earlier write (publishing, after a quick publish) would be dropped
+    // once the job is stored. Waiting here lets the last stage reach the row.
+    await progress.flush();
+    stored = await complete(job.id, job.attempts, {
+      status,
+      verdict: result.verdict.verdict,
+      result,
+      summary: summarize(result),
+      publication,
+      resolvedConfig,
+      error: errors.length ? errors.join("\n") : null,
+      headSha: ref.headSha,
+      baseSha: ref.baseSha,
+    });
+  } finally {
+    await approvalLock?.release();
+  }
   // A run superseded or cancelled meanwhile no longer speaks for the change,
   // and a trial never does. The review itself is stored by now, so a failed
   // sync must not fail the job.

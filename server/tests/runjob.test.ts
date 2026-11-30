@@ -1,7 +1,7 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { prisma } from "../src/lib/prisma.ts";
 import { applyPendingMerges } from "../src/services/backlog.ts";
-import type { IssueContext, ReviewResult, ToolAnnotation } from "../src/review/core/models.ts";
+import type { ChangeSet, IssueContext, ReviewResult, ToolAnnotation } from "../src/review/core/models.ts";
 import { ForgeCache } from "../src/review/forge/cache.ts";
 import { ForgeError } from "../src/review/forge/http.ts";
 import type { InlineComment } from "../src/review/forge/types.ts";
@@ -25,6 +25,8 @@ import { DEFAULT_CONFIG } from "../src/review/config/schema.ts";
 import { fingerprint } from "../src/review/core/fingerprint.ts";
 import type { FileDiffInput } from "../src/review/diff/parse.ts";
 import { APP_PATCH, makeChangeSet } from "./helpers/changeSet.ts";
+import { waitForLockWaiter } from "./helpers/locks.ts";
+import { holdChangeLock } from "../src/lib/changeLock.ts";
 import { mergePolicy, OPEN_LAYER, type PolicyLayer } from "../src/services/privacyPolicy.ts";
 import { WALKTHROUGH, fakeModel, modelFinding } from "./helpers/model.ts";
 import { EVERY_OUTPUT } from "./helpers/output.ts";
@@ -138,8 +140,21 @@ function deps(
     tools?: { annotations: ToolAnnotation[]; warnings: string[] } | Error;
     // What getChange throws instead of answering.
     changeError?: Error;
+    // The labels getChange reports.
+    labels?: string[];
+    // The source branch's live head getChange reports beside a lagging diff
+    // (GitLab's MR sha before its diff refs catch up).
+    liveHead?: string;
+    // How many reads report liveHead before the diff catches up; absent means
+    // every read does.
+    liveHeadReads?: number;
     // A summary comment from an earlier run is on the change.
     summaryOnForge?: boolean;
+    // What getChangeHead reports in place of the last getChange read, as when
+    // the change moved since.
+    movedHead?: { headSha?: string; baseSha?: string; baseRef?: string };
+    // Runs inside setApproval, before it answers.
+    onApproval?: () => Promise<void>;
     // Directory listings by "<ref>:<path>"; recorded as "dir:<ref>:<path>".
     dirs?: Record<string, string[]>;
   } = {},
@@ -148,18 +163,31 @@ function deps(
   const reads: string[] = [];
   const toolReads: string[] = [];
   const published: Published = { inline: [], summaries: [], statuses: [], descriptions: [], labels: [], threads: [] };
+  const approvals: { action: string; body: string; headSha: string; keepAt?: string }[] = [];
+  let changeReads = 0;
+  let lastChange: ChangeSet | undefined;
   const forge = {
     provider: "github" as const,
     getChange: async (_p: string, _n: number, cache?: ForgeCache) => {
       reads.push(cache ? "change:cached" : "change");
+      changeReads += 1;
       if (options.changeError) throw options.changeError;
       const change = makeChangeSet(!cache && options.freshFiles ? options.freshFiles : options.files);
-      return {
+      const lagging = options.liveHead !== undefined && (options.liveHeadReads === undefined || changeReads <= options.liveHeadReads);
+      // Past liveHeadReads the forge has diffed the push: the diff names it.
+      const caughtUp = options.liveHead !== undefined && !lagging;
+      return (lastChange = {
         ...change,
         title: options.title ?? change.title,
         author: "alice",
-        forgeRef: { ...change.forgeRef, headSha: options.head ?? "newhead", ...(options.base ? { baseSha: options.base } : {}) },
-      };
+        ...(options.labels ? { labels: options.labels } : {}),
+        ...(lagging ? { liveHeadSha: options.liveHead } : {}),
+        forgeRef: {
+          ...change.forgeRef,
+          headSha: caughtUp ? options.liveHead! : (options.head ?? "newhead"),
+          ...(options.base ? { baseSha: options.base } : {}),
+        },
+      });
     },
     compareCommits: async (_p: string, from: string, to: string) => {
       reads.push(`compare:${from}..${to}`);
@@ -178,7 +206,16 @@ function deps(
     getChangeHead: async () => {
       const states = options.states ?? ["open"];
       const state = states.length > 1 ? states.shift()! : states[0]!;
-      return { headSha: "newhead", baseSha: "base", title: "t", state, isDraft: false };
+      // The change as the last getChange read it, unless it moved since.
+      return {
+        headSha: options.movedHead?.headSha ?? lastChange?.forgeRef.headSha ?? options.head ?? "newhead",
+        baseSha: options.movedHead?.baseSha ?? lastChange?.forgeRef.baseSha ?? options.base ?? "base",
+        baseRef: options.movedHead?.baseRef ?? lastChange?.baseRef ?? "main",
+        ...(lastChange?.liveHeadSha && !options.movedHead?.headSha ? { liveHeadSha: lastChange.liveHeadSha } : {}),
+        title: "t",
+        state,
+        isDraft: false,
+      };
     },
     getLinkedIssues: async () => options.issues?.linked ?? [],
     searchIssues: async (_project: string, terms: string[]) => {
@@ -231,6 +268,11 @@ function deps(
       published.threads.push({ fingerprints, resolved });
       return { updated: fingerprints, failed: [] };
     },
+    setApproval: async (ref: { headSha: string }, action: { action: string; body: string; keepAt?: string }) => {
+      await options.onApproval?.();
+      approvals.push({ ...action, headSha: ref.headSha });
+      return { state: action.action === "approve" ? "approved" : "withdrawn" };
+    },
   } as unknown as Forge;
   const model = fakeModel(answers);
   const connections = Object.fromEntries(
@@ -242,7 +284,7 @@ function deps(
     credentialsFor: async () => ({ keys, baseUrls: {}, connections }),
     cache: options.cache,
   };
-  return { runDeps, reads, toolReads, model, published };
+  return { runDeps, reads, toolReads, model, published, approvals };
 }
 
 // These tests call runJob directly, one run after another, so nothing releases
@@ -1626,6 +1668,344 @@ describe("runJob with automatic triggers", () => {
     expect(pending).toBe(0);
     const stored = await prisma.reviewJob.findUniqueOrThrow({ where: { id: job.id } });
     expect(stored.status).toBe("skipped");
+  });
+});
+
+describe("runJob withdraws a stale approval on a skipped run", () => {
+  const approvingSettings = (triggers: Record<string, unknown> = {}) =>
+    prisma.repository.update({
+      where: { id: repositoryId },
+      data: { settings: { output: { approval: { enabled: true } }, triggers: { reviewOnPush: false, ...triggers } } },
+    });
+  const approved = { approval: { action: "approve", state: "approved", reasons: [] } };
+  // The base and target the stub change reports, unless a test moves them.
+  const reviewed = (
+    headSha: string,
+    publication: object | null = approved,
+    target: { baseSha?: string | null; baseRef?: string | null } = {},
+    row: { status?: "completed" | "failed"; finishedAt?: Date } = {},
+  ) =>
+    prisma.reviewJob.create({
+      data: {
+        repositoryId,
+        number: 42,
+        headSha,
+        baseSha: target.baseSha === undefined ? "base" : target.baseSha,
+        trigger: "manual",
+        status: row.status ?? "completed",
+        finishedAt: row.finishedAt ?? new Date(),
+        ...(target.baseRef !== null ? { result: { change: { baseRef: target.baseRef ?? "main" } } } : {}),
+        ...(publication ? { publication } : {}),
+      },
+    });
+  async function skippedPush(options: Parameters<typeof deps>[3] = {}, files: Parameters<typeof deps>[0] = {}) {
+    await enqueue({ repositoryId, number: 42, headSha: "newhead", trigger: "webhook", event: "push" });
+    const job = (await claimNext())!;
+    const { runDeps, approvals } = deps(files, {}, undefined, options);
+    await runJob(job, runDeps);
+    const stored = await prisma.reviewJob.findUniqueOrThrow({ where: { id: job.id } });
+    expect(stored.status).toBe("skipped");
+    return approvals;
+  }
+
+  it("withdraws when commits arrived since the last review", async () => {
+    await approvingSettings();
+    await reviewed("oldhead");
+    const approvals = await skippedPush();
+    expect(approvals).toEqual([
+      {
+        action: "withdraw",
+        headSha: "newhead",
+        body: expect.stringMatching(/commits since the last review were not reviewed/),
+      },
+    ]);
+  });
+
+  it("leaves it alone when the last review published an approval decision for this head", async () => {
+    await approvingSettings();
+    await reviewed("newhead");
+    expect(await skippedPush()).toEqual([]);
+  });
+
+  // GitLab moves the MR's sha on a push at once but its diff refs later: the
+  // diff fetched still names the reviewed head, while the branch moved on.
+  it("withdraws when the forge's diff still names the reviewed head but the branch moved on", async () => {
+    await approvingSettings();
+    await reviewed("newhead");
+    expect(await skippedPush({ liveHead: "pushed" })).toEqual([
+      {
+        action: "withdraw",
+        headSha: "newhead",
+        body: expect.stringMatching(/had not yet computed the diff of the latest push \(pushed\)/),
+      },
+    ]);
+  });
+
+  // The head was reviewed, but that review left no approval behind (approval
+  // was off, or the step failed or was refused), so a standing approval may
+  // be an older one: the forge decides by the approval's own commit.
+  it("asks the forge, keeping an approval of the head, when the review of this head published no approval", async () => {
+    await approvingSettings();
+    await reviewed("newhead", null);
+    expect(await skippedPush()).toEqual([
+      {
+        action: "withdraw",
+        headSha: "newhead",
+        keepAt: "newhead",
+        body: expect.stringMatching(/no published approval of the current commits is on record/),
+      },
+    ]);
+  });
+
+  it("does not trust an unchanged outcome recorded without its action", async () => {
+    await approvingSettings();
+    await reviewed("newhead", { approval: { state: "unchanged", reasons: [] } });
+    expect(await skippedPush()).toMatchObject([{ action: "withdraw", keepAt: "newhead" }]);
+  });
+
+  // The last review decided to withdraw (or request changes) but the write
+  // failed: the approval standing at this head is the one it meant to remove.
+  it.each(["withdraw", "request_changes"])("withdraws without keeping the head when the last review's %s failed", async (action) => {
+    await approvingSettings();
+    await reviewed("newhead", { approval: { action, state: "failed", reasons: ["1 finding at or above critical"] } });
+    expect(await skippedPush()).toEqual([
+      {
+        action: "withdraw",
+        headSha: "newhead",
+        body: expect.stringMatching(/no published approval of the current commits is on record/),
+      },
+    ]);
+  });
+
+  it("keeps an approval of the head when the last review's failed write was an approval", async () => {
+    await approvingSettings();
+    await reviewed("newhead", { approval: { action: "approve", state: "failed", reasons: [] } });
+    expect(await skippedPush()).toMatchObject([{ action: "withdraw", keepAt: "newhead" }]);
+  });
+
+  // A rerun at the same head failed, and so did its withdrawal: its decision is
+  // newer than the approval before it, so that approval is not kept.
+  it("withdraws without keeping the head when a later failed review's withdrawal failed", async () => {
+    await approvingSettings();
+    await reviewed("newhead", approved, {}, { finishedAt: new Date(Date.now() - 60_000) });
+    await reviewed(
+      "newhead",
+      { approval: { action: "withdraw", state: "failed", reasons: ["The review did not complete"] } },
+      {},
+      { status: "failed" },
+    );
+    expect(await skippedPush()).toEqual([
+      {
+        action: "withdraw",
+        headSha: "newhead",
+        body: expect.stringMatching(/no published approval of the current commits is on record/),
+      },
+    ]);
+  });
+
+  // A job that failed before publishing says nothing about the approval.
+  it("keeps the approval a review settled when a later job failed before publishing", async () => {
+    await approvingSettings();
+    await reviewed("newhead", approved, {}, { finishedAt: new Date(Date.now() - 60_000) });
+    await reviewed("newhead", null, {}, { status: "failed" });
+    expect(await skippedPush()).toEqual([]);
+  });
+
+  // Retention may have pruned the history while the forge approval stands. An
+  // approval records its commit but not its target, so nothing shows it still
+  // covers the change: it is withdrawn, even at this very head.
+  it("withdraws every approval, keeping none of the head, when no review is on record", async () => {
+    await approvingSettings();
+    expect(await skippedPush()).toEqual([
+      {
+        action: "withdraw",
+        headSha: "newhead",
+        body: expect.stringMatching(/no published approval of the current commits is on record/),
+      },
+    ]);
+  });
+
+  // A retarget or a moved base queues no review, so the approval the last
+  // review settled at this head was given for another target.
+  it("withdraws on a head already reviewed when the base or target branch changed since", async () => {
+    await approvingSettings();
+    await reviewed("newhead", approved, { baseSha: "oldbase" });
+    expect(await skippedPush()).toEqual([
+      { action: "withdraw", headSha: "newhead", body: expect.stringMatching(/target branch moved or was changed since the last review/) },
+    ]);
+  });
+
+  it("withdraws on a head already reviewed for another target branch", async () => {
+    await approvingSettings();
+    await reviewed("newhead", approved, { baseRef: "release" });
+    expect(await skippedPush()).toEqual([
+      { action: "withdraw", headSha: "newhead", body: expect.stringMatching(/target branch moved or was changed since the last review/) },
+    ]);
+  });
+
+  it("withdraws, keeping nothing at the head, when the last review recorded no target", async () => {
+    await approvingSettings();
+    await reviewed("newhead", approved, { baseSha: null, baseRef: null });
+    expect(await skippedPush()).toEqual([
+      { action: "withdraw", headSha: "newhead", body: expect.stringMatching(/target branch moved or was changed since the last review/) },
+    ]);
+  });
+
+  it("withdraws for a skip label even on a head already reviewed", async () => {
+    await approvingSettings({ reviewOnPush: true, skipLabels: ["no-bot"] });
+    await reviewed("newhead");
+    const approvals = await skippedPush({ labels: ["no-bot"] });
+    expect(approvals).toEqual([{ action: "withdraw", headSha: "newhead", body: expect.stringMatching(/label "no-bot"/) }]);
+  });
+
+  // The repository turned approval off for this change: whatever the last
+  // review settled, no earlier approval stands.
+  it("withdraws on a head already reviewed when the repository file vetoes approval", async () => {
+    await approvingSettings();
+    await reviewed("newhead");
+    const approvals = await skippedPush({}, { "base:.sentryward.yaml": "output:\n  approval:\n    enabled: false\n" });
+    expect(approvals).toEqual([{ action: "withdraw", headSha: "newhead", body: expect.stringMatching(/automatic approval is turned off/) }]);
+  });
+
+  // The last review settled the approval against the labels it saw; a hold
+  // label added since must not leave it standing, and keepAt must not keep it.
+  it("withdraws on a head already reviewed when an approval policy now holds the change back", async () => {
+    await prisma.repository.update({
+      where: { id: repositoryId },
+      data: { settings: { output: { approval: { enabled: true, blockLabels: ["do-not-merge"] } }, triggers: { reviewOnPush: false } } },
+    });
+    await reviewed("newhead");
+    const approvals = await skippedPush({ labels: ["do-not-merge"] });
+    expect(approvals).toEqual([{ action: "withdraw", headSha: "newhead", body: expect.stringMatching(/the change has the label "do-not-merge"/) }]);
+  });
+
+  it("does nothing while approval is off", async () => {
+    await prisma.repository.update({ where: { id: repositoryId }, data: { settings: { triggers: { reviewOnPush: false } } } });
+    await reviewed("oldhead");
+    expect(await skippedPush()).toEqual([]);
+  });
+
+  // The skip was decided on a snapshot: a push or retarget since then is
+  // handled by its own job or webhook, which a withdrawal here could undo.
+  it("leaves the approval alone when the change moved before the lock was taken", async () => {
+    await approvingSettings();
+    await reviewed("oldhead");
+    expect(await skippedPush({ movedHead: { headSha: "newer" } })).toEqual([]);
+    await prisma.reviewJob.deleteMany({ where: { status: "skipped" } });
+    expect(await skippedPush({ movedHead: { baseRef: "release" } })).toEqual([]);
+  });
+
+  // A review of this head that stores its record while the skipped run waits
+  // settled the approval: the history is read only once the lock is held.
+  it("reads the history only once it holds the approval lock", async () => {
+    await approvingSettings();
+    await reviewed("oldhead");
+    const lock = await holdChangeLock("approval", repositoryId, 42, { timeoutMs: 10_000 });
+    let pending: Promise<Awaited<ReturnType<typeof skippedPush>>> | undefined;
+    try {
+      pending = skippedPush();
+      await waitForLockWaiter();
+      await reviewed("newhead");
+    } finally {
+      await lock.release();
+    }
+    expect(await pending!).toEqual([]);
+  });
+});
+
+describe("runJob holding the approval lock", () => {
+  beforeEach(async () => {
+    await prisma.repository.update({ where: { id: repositoryId }, data: { settings: { output: { approval: { enabled: true } } } } });
+  });
+
+  // What a retarget webhook relies on: once it gets the lock, the run that
+  // approved has stored its record (services/providers/retarget.ts).
+  it("holds it from the approval write until the job is stored", async () => {
+    const job = await claimedJob();
+    let waiter: Promise<string> | undefined;
+    const { runDeps, approvals } = deps({}, { code_review: { findings: [] } }, undefined, {
+      onApproval: async () => {
+        waiter = holdChangeLock("approval", repositoryId, 42, { timeoutMs: 10_000 }).then(async (lock) => {
+          const row = await prisma.reviewJob.findUniqueOrThrow({ where: { id: job.id } });
+          await lock.release();
+          return row.status;
+        });
+        await waitForLockWaiter();
+      },
+    });
+
+    await runJob(job, runDeps);
+
+    expect(approvals).toEqual([expect.objectContaining({ action: "approve" })]);
+    expect(await waiter).toBe("completed");
+  });
+
+  // A hold that ran out let another holder in: the approval is checked
+  // against the change as it stands before the record says it stands.
+  it("checks the approval again when its hold ran out, withdrawing it on a moved change", async () => {
+    const run = async (movedHead?: { baseRef: string }) => {
+      const job = await claimedJob();
+      const { runDeps, approvals } = deps({}, { code_review: { findings: [] } }, undefined, {
+        ...(movedHead ? { movedHead } : {}),
+        // Past the hold's 100ms (its timeout less the margin kept for Prisma).
+        onApproval: () => new Promise((resolve) => setTimeout(resolve, 200)),
+      });
+      runDeps.approvalLockMs = 600;
+      await runJob(job, runDeps);
+      const stored = await prisma.reviewJob.findUniqueOrThrow({ where: { id: job.id } });
+      return { approvals, stored };
+    };
+
+    const kept = await run();
+    expect(kept.approvals.map((a) => a.action)).toEqual(["approve"]);
+    expect(kept.stored.publication).toMatchObject({ approval: { action: "approve", state: "approved" } });
+
+    await prisma.reviewJob.deleteMany({});
+    const moved = await run({ baseRef: "release" });
+    expect(moved.approvals.map((a) => a.action)).toEqual(["approve", "withdraw"]);
+    expect(moved.stored.publication).toMatchObject({
+      approval: { action: "withdraw", state: "withdrawn", reasons: [expect.stringMatching(/approval lock ran out/)] },
+    });
+  });
+});
+
+describe("runJob while the forge has not diffed the latest push", () => {
+  beforeEach(async () => {
+    await prisma.repository.update({
+      where: { id: repositoryId },
+      data: { settings: { output: { approval: { enabled: true } } } },
+    });
+  });
+
+  it("waits for the diff of the push and approves what it reviewed", async () => {
+    const job = await claimedJob();
+    const { runDeps, reads, approvals } = deps({}, { code_review: { findings: [] } }, undefined, { liveHead: "pushed", liveHeadReads: 1 });
+    runDeps.diffWaitMs = [0, 0, 0];
+
+    await runJob(job, runDeps);
+
+    // One wait was enough: the second read had the diff of the push, and the
+    // approval is for that commit, not the one the first read's diff named.
+    expect(reads.filter((read) => read.startsWith("change"))).toHaveLength(2);
+    expect(approvals).toEqual([expect.objectContaining({ action: "approve", headSha: "pushed" })]);
+  });
+
+  // The run may be the one the push queued, so no later review would withdraw
+  // an approval it left standing.
+  it("withdraws the approval when the diff still lags after waiting", async () => {
+    const job = await claimedJob();
+    const { runDeps, reads, approvals } = deps({}, { code_review: { findings: [] } }, undefined, { liveHead: "pushed" });
+    runDeps.diffWaitMs = [0];
+
+    await runJob(job, runDeps);
+
+    expect(reads.filter((read) => read.startsWith("change"))).toHaveLength(2);
+    expect(approvals).toEqual([expect.objectContaining({ action: "withdraw", headSha: "newhead" })]);
+    const stored = await prisma.reviewJob.findUniqueOrThrow({ where: { id: job.id } });
+    expect(stored.status).toBe("completed");
+    expect((stored.publication as { approval: { reasons: string[] } }).approval.reasons).toEqual([
+      expect.stringMatching(/had not yet computed the diff of the latest push \(pushed\)/),
+    ]);
   });
 });
 

@@ -17,6 +17,19 @@ export type ContextMode = "static" | "agentic"
 export type DeepEnabled = boolean | "auto"
 // Mirror RISK_KINDS in server/src/review/core/models.ts.
 export type RiskKind = "auth" | "database" | "api"
+export type ApprovalWhen = "pass" | "no_findings"
+
+// output.approval (server/src/review/publish/approve.ts).
+export interface ApprovalSettings {
+  enabled: boolean
+  when: ApprovalWhen
+  requestChanges: boolean
+  blockPaths: string[]
+  onlyAuthors: string[]
+  skipAuthors: string[]
+  blockLabels: string[]
+  blockOnRisk: RiskKind[]
+}
 
 // A team rule; mirrors ruleSchema in server/src/review/config/schema.ts.
 export interface Rule {
@@ -121,6 +134,7 @@ export interface ConfigOverride {
     highLevelSummaryInstructions?: string
     walkthroughLabels?: boolean
     walkthroughBlastRadius?: boolean
+    approval?: Partial<ApprovalSettings>
   }
   triggers?: {
     review?: ReviewTrigger
@@ -222,6 +236,7 @@ export interface EffectiveConfig {
     highLevelSummaryInstructions: string
     walkthroughLabels: boolean
     walkthroughBlastRadius: boolean
+    approval: ApprovalSettings
   }
   triggers: {
     review: ReviewTrigger
@@ -294,10 +309,36 @@ export interface ConfigSchema {
   thinkingBudgets: Record<ThinkingLevel, number>
 }
 
+// What approval resolves to with nothing set (server DEFAULT_CONFIG). An API
+// from before automatic approval sends no output.approval, and the form reads
+// it unguarded, so a missing or partial one is filled in with approval off.
+export const APPROVAL_OFF: ApprovalSettings = {
+  enabled: false,
+  when: "pass",
+  requestChanges: false,
+  blockPaths: [],
+  onlyAuthors: [],
+  skipAuthors: [],
+  blockLabels: [],
+  blockOnRisk: [],
+}
+
+export function withApprovalDefaults(config: EffectiveConfig): EffectiveConfig {
+  const approval = (config.output as Partial<EffectiveConfig["output"]> | undefined)?.approval
+  return { ...config, output: { ...config.output, approval: { ...APPROVAL_OFF, ...approval } } }
+}
+
+function normalizedGlobal(data: GlobalConfig): GlobalConfig {
+  return { ...data, config: withApprovalDefaults(data.config) }
+}
+
 export function useConfigSchema() {
   return useQuery({
     queryKey: ["config-schema"],
-    queryFn: () => api<ConfigSchema>("/config/schema"),
+    queryFn: async () => {
+      const schema = await api<ConfigSchema>("/config/schema")
+      return { ...schema, defaults: withApprovalDefaults(schema.defaults) }
+    },
     staleTime: Infinity,
   })
 }
@@ -307,7 +348,7 @@ const isConflict = (err: unknown) => err instanceof ApiError && err.status === 4
 export function useGlobalConfig() {
   return useQuery({
     queryKey: ["global-config"],
-    queryFn: () => api<GlobalConfig>("/config/global"),
+    queryFn: async () => normalizedGlobal(await api<GlobalConfig>("/config/global")),
   })
 }
 
@@ -315,7 +356,7 @@ export function useSaveGlobalConfig() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: ({ settings, revision }: { settings: ConfigOverride; revision: string }) =>
-      api<GlobalConfig>("/config/global", { method: "PUT", body: JSON.stringify({ settings, revision }) }),
+      api<GlobalConfig>("/config/global", { method: "PUT", body: JSON.stringify({ settings, revision }) }).then(normalizedGlobal),
     onSuccess: (data) => {
       queryClient.setQueryData(["global-config"], data)
       // Every repository's effective config sits on top of the global one.
@@ -332,8 +373,14 @@ export function useSaveGlobalConfig() {
 export function useRepoConfig(repoId: string | null, directory?: string) {
   return useQuery({
     queryKey: ["repo-config", repoId, directory ?? null],
-    queryFn: () =>
-      api<ResolvedConfig>(`/repos/${repoId}/config${directory ? `?directory=${encodeURIComponent(directory)}` : ""}`),
+    queryFn: async () => {
+      const resolved = await api<ResolvedConfig>(`/repos/${repoId}/config${directory ? `?directory=${encodeURIComponent(directory)}` : ""}`)
+      return {
+        ...resolved,
+        config: withApprovalDefaults(resolved.config),
+        ...(resolved.inherited ? { inherited: { ...resolved.inherited, config: withApprovalDefaults(resolved.inherited.config) } } : {}),
+      }
+    },
     enabled: Boolean(repoId),
   })
 }

@@ -15,6 +15,26 @@ export class ForgeError extends Error {
   }
 }
 
+// An approval write that failed in a way the adapter explains. `safeMessage` is
+// Sentryward's own account (whether an approval may still stand), fit for the
+// review record; `message` adds the upstream errors behind it, for the log.
+export class ApprovalWriteError extends Error {
+  constructor(
+    public safeMessage: string,
+    ...causes: unknown[]
+  ) {
+    super(causes.length ? `${safeMessage}: ${causes.map((c) => (c instanceof Error ? c.message : String(c))).join("; ")}` : safeMessage);
+  }
+}
+
+// Whether a failed write may still have landed: the request timed out, the
+// connection dropped, or the forge answered with a server error, none of which
+// says it did nothing. A 4xx is the forge refusing the write.
+export function isAmbiguousWriteError(err: unknown): boolean {
+  if (!(err instanceof ForgeError)) return true;
+  return err.status === 0 || err.status >= 500;
+}
+
 export interface ForgeHttpOptions {
   baseUrl: string;
   headers: () => Promise<Record<string, string>>;
@@ -56,8 +76,12 @@ export class ForgeHttp {
       const body = await res.text().catch(() => "");
       let message = body.slice(0, 300);
       try {
-        const parsed = JSON.parse(body) as { message?: unknown; error?: unknown };
+        const parsed = JSON.parse(body) as { message?: unknown; error?: unknown; errors?: unknown };
         message = String(parsed.message ?? parsed.error ?? message);
+        // GitHub's 422s put the reason in `errors` and only "Unprocessable
+        // Entity" in `message`; callers matching on the reason need both.
+        const details = errorDetails(parsed.errors);
+        if (details) message = `${message}: ${details}`;
       } catch {
         // Not JSON; keep the raw excerpt.
       }
@@ -134,4 +158,22 @@ export function linkHeaderNext(res: Response): string | null {
 
 export function isNotFound(err: unknown): boolean {
   return err instanceof ForgeError && err.status === 404;
+}
+
+// GitHub's `errors` holds strings or `{ resource, field, code, message }`
+// objects; only the text is useful in an error message.
+function errorDetails(errors: unknown): string {
+  if (!Array.isArray(errors)) return "";
+  return errors
+    .map((entry) => {
+      if (typeof entry === "string") return entry;
+      if (entry && typeof entry === "object") {
+        const { message, code } = entry as { message?: unknown; code?: unknown };
+        return typeof message === "string" ? message : typeof code === "string" ? code : "";
+      }
+      return "";
+    })
+    .filter(Boolean)
+    .join("; ")
+    .slice(0, 300);
 }

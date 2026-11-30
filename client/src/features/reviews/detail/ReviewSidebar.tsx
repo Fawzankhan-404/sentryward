@@ -61,6 +61,29 @@ function publicationText(publication: Publication, forge: string) {
   return parts.length ? `Posted to ${forge}: ${parts.join(", ")}` : `Nothing posted to ${forge}`
 }
 
+// "unchanged" means the forge already showed what this run decided: an
+// approval still standing, or none to withdraw.
+function approvalText(approval: NonNullable<Publication["approval"]>) {
+  switch (approval.state) {
+    case "approved":
+      return "Approved"
+    case "changes_requested":
+      return "Changes requested"
+    case "withdrawn":
+      return "Withdrawn"
+    // Declined by the forge or by Sentryward's own checks (no bot identity, a
+    // head that moved); the note says which and why.
+    case "refused":
+      return "Not applied"
+    case "failed":
+      return "Failed"
+    default:
+      // A request for changes already standing is still one.
+      if (approval.action === "request_changes") return "Changes requested"
+      return approval.reasons.length ? "Not approved" : "Still approved"
+  }
+}
+
 function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="flex items-baseline justify-between gap-3">
@@ -305,6 +328,16 @@ function PublicationCard({ publication, forge }: { publication: Publication; for
   return (
     <SideCard title="Publication">
       <p>{publicationText(publication, forge)}</p>
+      {publication.approval && (
+        <div>
+          <p>Approval: {approvalText(publication.approval)}</p>
+          {[...publication.approval.reasons, ...(publication.approval.note ? [publication.approval.note] : [])].map((line) => (
+            <p key={line} className="text-muted-foreground">
+              {line}
+            </p>
+          ))}
+        </div>
+      )}
       {problems.length > 0 && (
         <ul className="list-disc pl-4 text-destructive">
           {problems.map((problem) => (
