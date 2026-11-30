@@ -159,8 +159,9 @@ export async function suggestRules(
 
 // "/sentryward remember <convention>": one explicit request from someone on
 // the team, drafted into at most one rule (worker/runRemember.ts). Unlike the
-// history run there is no evidence to cite: the request is the reason, and an
-// admin still approves the draft.
+// history run there are no comments or dismissals to cite: the request itself
+// is the sole evidence, stored as a "request" excerpt on the suggestion, and
+// an admin still approves the draft.
 
 const REMEMBER_OUTPUT_TOKENS = 1500;
 

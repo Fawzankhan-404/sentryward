@@ -211,9 +211,13 @@ export async function saveRuleSuggestionSettings(req: Request, res: Response) {
     const inWorkspace = { repository: { connection: { workspaceId } } };
     if (!enabled) {
       await tx.reviewComment.deleteMany({ where: inWorkspace });
-      // Remember requests waiting or done hold people's words as well. One the
-      // worker is running checks this row again before saving (runRemember.ts)
-      // and is deleted by retention later.
+      // Remember requests hold people's words as well. One the worker is
+      // running keeps its row (the worker still has to finish it, and
+      // retention removes it later) but loses its text now. The blank text is
+      // also what stops that run: runRemember.ts checks it before and during
+      // the model call and again under lock before saving, so turning
+      // suggestions back on meanwhile does not revive the request.
+      await tx.rememberRequest.updateMany({ where: { ...inWorkspace, status: "running" }, data: { text: "" } });
       await tx.rememberRequest.deleteMany({ where: { ...inWorkspace, status: { not: "running" } } });
       await stripCommentExcerpts(tx, workspaceId, undefined, { requests: true });
     } else if (excludedReviewers.length) {

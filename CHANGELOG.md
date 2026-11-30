@@ -15,12 +15,14 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   drafts one rule from it with the workspace's review model, under its privacy
   restrictions, and adds it as a pending rule suggestion for an admin to edit
   and approve. Sentryward answers in the thread, or with a comment of its own,
-  naming the drafted rule or why none was drafted (suggestions off, privacy
-  settings, declined by the model, already discarded, or over the limits of 5
-  requests per change a day and 20 pending per workspace). Suggestions record
-  their source, and the Rule suggestions page shows the request as their
-  evidence. Request text is deleted with stored review comments, by retention
-  and when suggestions are turned off.
+  in fixed text saying whether a rule was drafted or why not (suggestions off,
+  privacy settings, declined, or over the limits of 5 requests per change a day
+  and 20 pending per workspace); it never posts model output. An answer that
+  cannot be posted is retried. Suggestions record their source, and the Rule
+  suggestions page shows the request as their evidence. Request text is deleted
+  with stored review comments, by retention and when suggestions are turned
+  off; a request being worked on at that moment loses its text at once and
+  saves nothing, and its row goes at the next retention pass.
 - Automatic approval. With `output.approval.enabled` on (**Approve clean
   reviews** on the Display tab, off by default) a clean review approves the
   PR/MR (a GitHub `APPROVE` review at the head commit, a GitLab approval pinned

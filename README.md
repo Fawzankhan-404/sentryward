@@ -2032,13 +2032,22 @@ the change or on a diff line:
   declined too. A clashing id gets a `-2`, `-3`... suffix, and a pattern RE2
   rejects is dropped.
 - Sentryward answers in the diff thread, or with a comment of its own for a
-  comment on the change, naming the drafted rule or why none was drafted. With
-  suggestions off it only says so. People without push access get no answer.
+  comment on the change. The answer is fixed text saying only whether a rule
+  was drafted or which kind of reason stopped it (suggestions off, privacy
+  settings, a limit, or declined); it never quotes the model, since the model
+  saw rules from every repository in the workspace. The drafted rule and the
+  model's reasoning are on the Rule suggestions page. An answer that cannot be
+  posted is retried (up to `WORKER_MAX_ATTEMPTS`) without drafting again.
+  People without push access get no answer.
 - Limits: 5 requests per change a day, and 20 command suggestions pending per
-  workspace.
+  workspace, counted again under a workspace lock when the suggestion is saved.
 - The request text is deleted with the stored review comments: past the
   retention cutoff, and when suggestions are turned off (which also strips it
-  from suggestions, as comment excerpts are).
+  from suggestions, as comment excerpts are). A request the worker is running
+  at that moment loses its text at once, stops before or during its model call,
+  and saves nothing, even if suggestions are turned back on meanwhile; its row
+  goes at the next retention pass. A request found with suggestions off keeps
+  no text either. The suggestion's rationale names no person or change.
 
 ### Static analysis findings
 

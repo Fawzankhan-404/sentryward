@@ -24,16 +24,36 @@ export async function claimNextRemember(): Promise<RememberRequest | null> {
 export interface FinishRememberInput {
   status: "done" | "skipped" | "failed";
   replyId?: string;
-  error?: string;
+  error?: string | null;
 }
 
 // Only a running request is finished, so a run that outlived its bound (and
-// was failed) cannot overwrite that.
-export async function finishRemember(id: string, input: FinishRememberInput, db: Prisma.TransactionClient = prisma): Promise<void> {
+// was failed) cannot overwrite that. `attempts` (the claim's count) narrows it
+// to that one claim: a stale run cannot finish the rerun that followed it.
+export async function finishRemember(
+  id: string,
+  input: FinishRememberInput,
+  attempts?: number,
+  db: Prisma.TransactionClient = prisma,
+): Promise<void> {
   await db.rememberRequest.updateMany({
-    where: { id, status: "running" },
+    where: { id, status: "running", ...(attempts !== undefined ? { attempts } : {}) },
     data: { ...input, lockedAt: null, finishedAt: new Date() },
   });
+}
+
+// The answer could not be posted: back to the queue while attempts remain, so
+// the next claim posts it (the stored outcome means no second model call or
+// suggestion), and done with the error once they run out.
+export async function retryRemember(id: string, attempts: number, error: string, maxAttempts: number): Promise<void> {
+  if (attempts < maxAttempts) {
+    await prisma.rememberRequest.updateMany({
+      where: { id, status: "running", attempts },
+      data: { status: "queued", error, lockedAt: null },
+    });
+    return;
+  }
+  await finishRemember(id, { status: "done", error }, attempts);
 }
 
 // A worker that died mid-request: back to the queue, or failed once out of
