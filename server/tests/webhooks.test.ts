@@ -9,6 +9,7 @@ import { applyPendingMerges } from "../src/services/backlog.ts";
 import { parseReviewCommand } from "../src/lib/webhook.ts";
 import { MAX_FOCUS } from "../src/review/core/models.ts";
 import { fetchStub } from "./helpers/fetchStub.ts";
+import { waitForLockWaiter } from "./helpers/locks.ts";
 import { encryptWithOtherKey } from "./helpers/foreignKey.ts";
 import { createUser } from "./helpers/users.ts";
 
@@ -559,27 +560,34 @@ describe("POST /api/webhooks/github", () => {
     ]);
     vi.stubGlobal("fetch", stub.fetch);
     const lock = await holdChangeLock("approval", repo.id, 42, { timeoutMs: 10_000 });
+    let released = false;
+    let pending: Promise<Awaited<ReturnType<typeof sendGithub>>> | undefined;
+    try {
+      pending = Promise.resolve(sendGithub("pull_request", { ...prEvent("edited"), changes: { base: { ref: { from: "main" } } } }));
+      // The delivery is queued on the lock, not merely not started yet.
+      await waitForLockWaiter();
+      // Nothing read the change while the run held the lock.
+      expect(stub.calls.filter((c) => /\/pulls\/42$/.test(c.url))).toEqual([]);
+      await prisma.reviewJob.create({
+        data: {
+          repositoryId: repo.id,
+          number: 42,
+          headSha: "sha1",
+          baseSha: "newbase",
+          trigger: "manual",
+          status: "completed",
+          finishedAt: new Date(),
+          result: { change: { baseRef: "release" } },
+          publication: { approval: { action: "approve", state: "approved", reasons: [] } },
+        },
+      });
+      await lock.release();
+      released = true;
+    } finally {
+      if (!released) await lock.release();
+    }
 
-    const pending = Promise.resolve(sendGithub("pull_request", { ...prEvent("edited"), changes: { base: { ref: { from: "main" } } } }));
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    // Nothing read the change while the run held the lock.
-    expect(stub.calls.filter((c) => /\/pulls\/42$/.test(c.url))).toEqual([]);
-    await prisma.reviewJob.create({
-      data: {
-        repositoryId: repo.id,
-        number: 42,
-        headSha: "sha1",
-        baseSha: "newbase",
-        trigger: "manual",
-        status: "completed",
-        finishedAt: new Date(),
-        result: { change: { baseRef: "release" } },
-        publication: { approval: { action: "approve", state: "approved", reasons: [] } },
-      },
-    });
-    await lock.release();
-
-    const res = await pending;
+    const res = await pending!;
     expect(res.body.outcome).toBe("approval_current");
     expect(stub.calls.filter((c) => c.method === "PUT")).toEqual([]);
   });

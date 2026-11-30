@@ -790,11 +790,15 @@ output:
 - **Skipped runs**: when a run is skipped (automatic reviews off for pushes, a
   draft, a burst pause, a skip filter), Sentryward withdraws its approval if
   commits arrived since the last review, or if the skip came from a skip
-  label, author, title or branch filter. When no earlier review is on record
-  (its history was pruned), it still asks the forge to withdraw; on GitHub an
-  approval of the current head is kept, while on GitLab, where approvals record
-  no commit, it is withdrawn. An approval never covers commits Sentryward did
-  not review.
+  label, author, title or branch filter. An approval stands only when the last
+  recorded review saw the same head, base commit and target branch. If that
+  review settled the approval, it is left alone; if its approval step did not
+  (approval was off, or the write was refused) and it did not decide to
+  withdraw or request changes, GitHub keeps an approval of the current head and
+  GitLab, where approvals record no commit, withdraws it. With no such record
+  (its history was pruned, or the head or target moved), every approval is
+  withdrawn on both forges. An approval never covers commits Sentryward did not
+  review.
 - **Its own account**: Sentryward has to know the login it acts as to find and
   withdraw its approval, and that login must be Sentryward's alone, or a
   withdrawal would also remove a person's own approval. On GitHub that means a

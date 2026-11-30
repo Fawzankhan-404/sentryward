@@ -590,6 +590,17 @@ describe("GitHub publishing", () => {
     const lost = github([noReviews, pullAt("head"), failedPost, { url: /\/pulls\/42\/reviews\?per_page=100$/, body: [] }]);
     await expect(lost.gh.setApproval(ghRef, { action: "approve", body: "ok" })).rejects.toThrow(/502/);
 
+    // Only someone else's new approval at the head showed up: not this write,
+    // so its own error stands and nobody's review is dismissed.
+    const theirs = github([
+      noReviews,
+      pullAt("head"),
+      failedPost,
+      { url: /\/pulls\/42\/reviews\?per_page=100$/, body: [{ id: 10, state: "APPROVED", commit_id: "head", user: { login: "alice" } }] },
+    ]);
+    await expect(theirs.gh.setApproval(ghRef, { action: "approve", body: "ok" })).rejects.toThrow(/502/);
+    expect(theirs.calls.filter((c) => c.method === "PUT")).toEqual([]);
+
     // It could not be checked.
     const unknown = github([noReviews, pullAt("head"), failedPost, { url: /\/pulls\/42\/reviews\?per_page=100$/, status: 500, body: {} }]);
     await expect(unknown.gh.setApproval(ghRef, { action: "approve", body: "ok" })).rejects.toThrow(/may stand unchecked/);

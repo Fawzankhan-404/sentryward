@@ -92,6 +92,14 @@ export const LISTS = [
 export type ListName = (typeof LISTS)[number]["name"]
 export type TriggerListName = Extract<(typeof LISTS)[number], { section: "triggers" }>["name"]
 export const TRIGGER_LISTS = LISTS.filter((list) => list.section === "triggers").map((list) => list.name) as TriggerListName[]
+export type ApprovalListName = Extract<(typeof LISTS)[number], { section: "output.approval" }>["name"]
+const APPROVAL_LISTS = new Set<string>(LISTS.filter((list) => list.section === "output.approval").map((list) => list.name))
+// The approval policies keep an explicitly empty list apart from inheriting:
+// a repository's [] replaces the workspace's list (the dashboard layers
+// replace, server/src/review/config/resolve.ts), so it must survive a save.
+export function isApprovalList(name: ListName): name is ApprovalListName {
+  return APPROVAL_LISTS.has(name)
+}
 
 // Where a list is saved, e.g. "output.approval.blockPaths".
 export function listPath(name: ListName): string {
@@ -277,8 +285,11 @@ export interface FormState {
   flags: Record<FlagName, boolean | undefined>
   // INHERIT inherits.
   choices: Record<ChoiceName, string>
-  // Empty inherits.
+  // Empty inherits, except for an approval list in clearedLists.
   lists: Record<ListName, string[]>
+  // Approval lists saved as an explicit empty list, which replaces the
+  // inherited one instead of inheriting it. Absent means none.
+  clearedLists?: Partial<Record<ApprovalListName, true>>
 }
 
 export type FormErrors = Partial<
@@ -470,7 +481,12 @@ export function toForm(settings: ConfigOverride): FormState {
     choices[choice.name] = typeof value === "string" || typeof value === "boolean" ? String(value) : INHERIT
   }
   const lists = {} as FormState["lists"]
-  for (const { name } of LISTS) lists[name] = [...((at(settings, listPath(name)) as string[] | undefined) ?? [])]
+  const clearedLists: Partial<Record<ApprovalListName, true>> = {}
+  for (const { name } of LISTS) {
+    const saved = at(settings, listPath(name)) as string[] | undefined
+    lists[name] = [...(saved ?? [])]
+    if (isApprovalList(name) && saved?.length === 0) clearedLists[name] = true
+  }
   return {
     profile: settings.profile ?? INHERIT,
     model: settings.llm?.model ?? "",
@@ -489,6 +505,7 @@ export function toForm(settings: ConfigOverride): FormState {
     numbers,
     choices,
     lists,
+    ...(Object.keys(clearedLists).length ? { clearedLists } : {}),
     ignorePaths: (settings.ignorePaths ?? []).join("\n"),
     instructions: settings.instructions ?? "",
     summaryInstructions: settings.output?.highLevelSummaryInstructions ?? "",
@@ -561,7 +578,8 @@ export function toSettings(base: ConfigOverride, form: FormState): ConfigOverrid
   }
   for (const list of LISTS) {
     const entries = tagList(form.lists[list.name])
-    ;(fields[list.section] ??= []).push(["key" in list ? list.key : list.name, entries.length ? entries : undefined])
+    const cleared = isApprovalList(list.name) && form.clearedLists?.[list.name] === true
+    ;(fields[list.section] ??= []).push(["key" in list ? list.key : list.name, entries.length ? entries : cleared ? [] : undefined])
   }
   for (const spec of NUMBERS) {
     ;(fields[spec.section] ??= []).push([spec.name, parseNumber(spec, form.numbers[spec.name])])

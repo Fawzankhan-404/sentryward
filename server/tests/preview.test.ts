@@ -74,6 +74,24 @@ describe("previewPublication", () => {
     expect((await previewPublication(requesting, "gitlab")).approval).toEqual({ action: "withdraw", reasons: ["1 finding at or above critical"] });
   });
 
+  // A clean review the walkthrough labels: the policy is judged on the labels
+  // this run adds, as publishing does.
+  it("holds the approval back on a hold label the walkthrough adds", async () => {
+    const labelled = (blockLabels: string[]) =>
+      resolveConfig({
+        global: {
+          // Leaves out the sample's critical security finding, so the verdict passes.
+          review: { categories: ["bug", "reliability"] },
+          output: { ...EVERY_OUTPUT, blastRadiusLabel: true, approval: { enabled: true, blockLabels } },
+        },
+      }).config;
+    const held = await previewPublication(labelled(["Medium blast radius"]), "github");
+    expect(held.pr.labels).toContain("Medium blast radius");
+    expect(held.approval).toEqual({ action: "withdraw", reasons: ['The change has the label "Medium blast radius"'] });
+    // Without the hold label the same review approves: the label held it back.
+    expect((await previewPublication(labelled([]), "github")).approval).toEqual({ action: "approve", reasons: [] });
+  });
+
   it("shows each optional walkthrough part only while its setting is on", async () => {
     const all = await previewPublication(config(), "github");
     expect(all.summaryComment).toContain("```mermaid\nsequenceDiagram");

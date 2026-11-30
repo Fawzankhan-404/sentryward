@@ -2,7 +2,7 @@ import type { DirListing } from "../context/gather.ts";
 import { markersIn, SUMMARY_MARKER, withoutDescriptionBlock } from "../core/markers.ts";
 import type { ChangedFile, ChangeSet, ChangeType, ForgeRef, IssueContext } from "../core/models.ts";
 import { toChangedFile } from "../diff/parse.ts";
-import { ForgeError, ForgeHttp, isAmbiguousWriteError, isNotFound, type FetchLike } from "./http.ts";
+import { ApprovalWriteError, ForgeError, ForgeHttp, isAmbiguousWriteError, isNotFound, type FetchLike } from "./http.ts";
 import { cacheKey, cached, type ForgeCache } from "./cache.ts";
 import { MAX_CANDIDATE_ISSUES, MAX_LINKED_ISSUES } from "./issues.ts";
 import {
@@ -213,10 +213,6 @@ const GL_BASE_MOVED: ApprovalOutcome = {
   note: "The merge request's target branch moved or was changed during the review; rerun the review to decide on an approval",
 };
 
-function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
 // Whether the merge request still is what the review saw: its head, the diff
 // refs its diff was read against, and its target branch. Without diff refs it
 // cannot be confirmed, which counts as moved. GitLab prepares diff versions
@@ -236,6 +232,12 @@ function glHeldLabel(mr: GlMergeRequest, holdLabels: string[] | undefined): stri
   if (!holdLabels?.length) return undefined;
   return (mr.labels ?? []).find((name) => holdLabels.includes(name));
 }
+
+// A merge request GitLab has diffed.
+type DiffedMergeRequest = GlMergeRequest & { diff_refs: NonNullable<GlMergeRequest["diff_refs"]> };
+
+// The merge request's diff refs moved while its diffs were listed.
+class DiffMovedError extends Error {}
 
 function nextPage(res: Response, current: string): string | null {
   const next = res.headers.get("x-next-page");
@@ -350,19 +352,20 @@ export class GitLabAdapter implements ForgeAdapter, ForgePublisher, ForgeHooks, 
   }
 
   async getChange(project: string, number: number, cache?: ForgeCache): Promise<ChangeSet> {
-    const base = `${this.project(project)}/merge_requests/${number}`;
-    const mr = await this.http.json<GlMergeRequest>(base);
-    if (!mr.diff_refs) {
-      throw new Error(`Merge request !${number} has no diff yet`);
+    let read: { mr: DiffedMergeRequest; diffs: GlDiff[]; overflow: boolean };
+    try {
+      read = await this.readMergeRequestDiffs(project, number, cache);
+    } catch (err) {
+      if (!(err instanceof DiffMovedError)) throw err;
+      // One retry: a new diff version landing mid-read is common, two in a row are not.
+      try {
+        read = await this.readMergeRequestDiffs(project, number, cache);
+      } catch (again) {
+        if (!(again instanceof DiffMovedError)) throw again;
+        throw new Error(`Merge request !${number} kept moving while its diffs were being read; rerun the review`);
+      }
     }
-    const refs = mr.diff_refs;
-    // The diffs of an MR are fixed by its diff refs.
-    // The cached value carries the overflow flag; the key changed with its shape.
-    const { diffs, overflow } = await cached(
-      cache,
-      cacheKey("gitlab-diffs-v2", this.host, project, number, refs.base_sha, refs.start_sha, refs.head_sha),
-      () => this.mergeRequestDiffs(base),
-    );
+    const { mr, diffs, overflow } = read;
 
     return {
       forgeRef: {
@@ -389,12 +392,48 @@ export class GitLabAdapter implements ForgeAdapter, ForgePublisher, ForgeHooks, 
     };
   }
 
+  // `/diffs` and `/changes` list the MR's current diff version, not the one the
+  // diff refs read before them name, so a new version between the two reads
+  // would pair one version's files with another's refs, in the change set
+  // (which the approval's freshness checks compare against) and in the cache.
+  // The MR is read again after the listing, inside the memoized fetch: a
+  // listing whose diff refs moved underneath throws, so it is neither used nor
+  // cached. Only the diff refs are compared: a source sha ahead of them is the
+  // diff lag liveHeadSha reports, and the listing still matches the refs.
+  private async readMergeRequestDiffs(
+    project: string,
+    number: number,
+    cache?: ForgeCache,
+  ): Promise<{ mr: DiffedMergeRequest; diffs: GlDiff[]; overflow: boolean }> {
+    const base = `${this.project(project)}/merge_requests/${number}`;
+    const mr = await this.http.json<GlMergeRequest>(base);
+    if (!mr.diff_refs) {
+      throw new Error(`Merge request !${number} has no diff yet`);
+    }
+    const refs = mr.diff_refs;
+    // The cached value carries the overflow flag; the key changed with its shape.
+    const { diffs, overflow } = await cached(
+      cache,
+      cacheKey("gitlab-diffs-v2", this.host, project, number, refs.base_sha, refs.start_sha, refs.head_sha),
+      async () => {
+        const listed = await this.mergeRequestDiffs(base);
+        const after = (await this.http.json<GlMergeRequest>(base)).diff_refs;
+        if (!after || after.base_sha !== refs.base_sha || after.start_sha !== refs.start_sha || after.head_sha !== refs.head_sha) {
+          throw new DiffMovedError();
+        }
+        return listed;
+      },
+    );
+    return { mr: { ...mr, diff_refs: refs }, diffs, overflow };
+  }
+
   async getChangeHead(project: string, number: number): Promise<ChangeHead> {
     const mr = await this.http.json<GlMergeRequest>(`${this.project(project)}/merge_requests/${number}`);
     return {
       headSha: mr.diff_refs?.head_sha ?? mr.sha,
       baseSha: mr.diff_refs?.base_sha ?? mr.target_branch,
       baseRef: mr.target_branch,
+      ...(mr.diff_refs ? { startSha: mr.diff_refs.start_sha } : {}),
       ...liveHead(mr),
       title: mr.title,
       state: mr.state === "merged" ? "merged" : mr.state === "closed" ? "closed" : "open",
@@ -843,7 +882,7 @@ export class GitLabAdapter implements ForgeAdapter, ForgePublisher, ForgeHooks, 
       try {
         await this.http.request(`${mr}/unapprove`, { method: "POST" });
       } catch (err) {
-        throw new Error(`The merge request's target branch moved during the review, and withdrawing the earlier approval failed, so it still stands: ${errorText(err)}`);
+        throw new ApprovalWriteError(`The merge request's target branch moved during the review, and withdrawing the earlier approval failed, so it still stands`, err);
       }
       return { ...GL_BASE_MOVED, state: "withdrawn" };
     }
@@ -880,21 +919,21 @@ export class GitLabAdapter implements ForgeAdapter, ForgePublisher, ForgeHooks, 
       try {
         await this.http.request(`${mr}/unapprove`, { method: "POST" });
       } catch (err) {
-        throw new Error(`The merge request got the label "${afterLabel}" while it was being approved, and withdrawing the approval failed, so it still stands: ${errorText(err)}`);
+        throw new ApprovalWriteError(`The merge request got the label "${afterLabel}" while it was being approved, and withdrawing the approval failed, so it still stands`, err);
       }
       return { state: "withdrawn", heldLabel: afterLabel };
     }
     if (after || unconfirmed !== undefined) {
       // Withdrawn whenever its freshness is not confirmed; a failure throws so
       // the review shows an error, as on GitHub.
-      const why = unconfirmed !== undefined ? `the merge request could not be re-read (${errorText(unconfirmed)})` : "the merge request moved on during the review";
+      const why = unconfirmed !== undefined ? "the merge request could not be re-read" : "the merge request moved on during the review";
       try {
         await this.http.request(`${mr}/unapprove`, { method: "POST" });
       } catch (err) {
-        throw new Error(`The approval could not be confirmed because ${why}, and withdrawing it failed, so it still stands: ${errorText(err)}`);
+        throw new ApprovalWriteError(`The approval could not be confirmed because ${why}, and withdrawing it failed, so it still stands`, ...(unconfirmed !== undefined ? [unconfirmed] : []), err);
       }
       if (unconfirmed !== undefined) {
-        throw new Error(`Could not confirm the merge request was still at the reviewed commits, so the approval was withdrawn: ${errorText(unconfirmed)}`);
+        throw new ApprovalWriteError(`Could not confirm the merge request was still at the reviewed commits, so the approval was withdrawn`, unconfirmed);
       }
       return after!;
     }
@@ -914,11 +953,14 @@ export class GitLabAdapter implements ForgeAdapter, ForgePublisher, ForgeHooks, 
       try {
         await this.http.request(`${mr}/unapprove`, { method: "POST" });
       } catch (unapproveError) {
-        throw new Error(
-          `Approving gave no clear answer (${errorText(writeError)}), checking whether it landed failed (${errorText(readError)}), and withdrawing it failed too, so it may stand unchecked: ${errorText(unapproveError)}`,
+        throw new ApprovalWriteError(
+          "Approving gave no clear answer, checking whether it landed failed, and withdrawing it failed too, so it may stand unchecked",
+          writeError,
+          readError,
+          unapproveError,
         );
       }
-      throw new Error(`Approving gave no clear answer (${errorText(writeError)}) and checking whether it landed failed, so any approval was withdrawn: ${errorText(readError)}`);
+      throw new ApprovalWriteError("Approving gave no clear answer and checking whether it landed failed, so any approval was withdrawn", writeError, readError);
     }
     if (!approved) throw writeError;
   }

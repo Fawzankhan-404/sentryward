@@ -15,6 +15,18 @@ export class ForgeError extends Error {
   }
 }
 
+// An approval write that failed in a way the adapter explains. `safeMessage` is
+// Sentryward's own account (whether an approval may still stand), fit for the
+// review record; `message` adds the upstream errors behind it, for the log.
+export class ApprovalWriteError extends Error {
+  constructor(
+    public safeMessage: string,
+    ...causes: unknown[]
+  ) {
+    super(causes.length ? `${safeMessage}: ${causes.map((c) => (c instanceof Error ? c.message : String(c))).join("; ")}` : safeMessage);
+  }
+}
+
 // Whether a failed write may still have landed: the request timed out, the
 // connection dropped, or the forge answered with a server error, none of which
 // says it did nothing. A 4xx is the forge refusing the write.

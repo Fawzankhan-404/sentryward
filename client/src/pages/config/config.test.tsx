@@ -1176,6 +1176,51 @@ describe("Configuration page", { timeout: 20_000 }, () => {
     expect(screen.getByRole("button", { name: "Save settings" })).toBeEnabled()
   })
 
+  // A repository's empty approval list replaces the global one; saving the
+  // form keeps it, and only the reset button goes back to inheriting.
+  it("keeps a repository's empty approval list and resets it to inherit", async () => {
+    let patched: unknown
+    const approving = { ...effective, output: { ...effective.output, approval: { ...effective.output.approval, enabled: true, blockPaths: ["infra/**"] } } }
+    mockApi(
+      globalRoutes({
+        "GET /api/config/global": { ...globalConfig({ output: { approval: { enabled: true, blockPaths: ["infra/**"] } } }), config: approving },
+        "GET /api/repos": {
+          repos: [repo("r1", "team/web", { followGlobal: false, settings: { output: { approval: { blockPaths: [] } } } })],
+        },
+        "GET /api/repos/r1/config": { ref: "main", repoFile: null, warnings: [], config: approving, sources: {} },
+        "PATCH /api/repos/r1": (init?: RequestInit) => {
+          patched = JSON.parse(String(init?.body))
+          return jsonResponse(200, { repo: repo("r1", "team/web", { followGlobal: false }) })
+        },
+      }),
+    )
+    renderWithProviders(<App />, { route: "/configuration?repo=r1&tab=display" })
+
+    expect(await screen.findByText("Saved as empty: the inherited list (infra/**) does not apply here.")).toBeInTheDocument()
+    await userEvent.click(screen.getByRole("button", { name: "Reset Never approve paths to inherited" }))
+    expect(screen.queryByText(/Saved as empty/)).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole("button", { name: "Save settings" }))
+
+    await waitFor(() => expect(patched).toMatchObject({ settings: {} }))
+  })
+
+  // An API from before automatic approval sends no output.approval.
+  it("shows the Display tab with approval off when the API sends no approval settings", async () => {
+    const { approval: _approval, ...output } = effective.output
+    const older = { ...effective, output }
+    mockApi(
+      globalRoutes({
+        "GET /api/config/global": { ...globalConfig(), config: older },
+        "GET /api/config/schema": { ...schema, defaults: older },
+      }),
+    )
+    renderWithProviders(<App />, { route: "/configuration" })
+
+    await openTab("Display")
+    expect(await screen.findByRole("combobox", { name: "Approve clean reviews" })).toBeInTheDocument()
+    expect(screen.getByLabelText("Never approve paths")).toBeDisabled()
+  })
+
   it("tags each effective value with where it comes from, naming the profile", async () => {
     mockApi(
       globalRoutes({

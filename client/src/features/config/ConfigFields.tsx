@@ -84,6 +84,7 @@ import {
   FLAGS,
   INHERIT,
   listPath,
+  isApprovalList,
   TRIGGER_LISTS,
   MAX_FALLBACK_MODELS,
   MAX_RULE_PATTERN,
@@ -444,7 +445,7 @@ const CHOICE_INFO: Record<
   approval: {
     label: "Approve clean reviews",
     description:
-      "Approve the PR/MR when the review is clean, and withdraw that approval when a later review is not. Never merges. The connection needs the right to approve (GitHub: Pull requests write; GitLab: Developer or above).",
+      "Approve the PR/MR when the review is clean, and withdraw that approval when a later review is not. Never merges. Sentryward must act as an identity of its own, or it makes no approval decision: on GitHub a GitHub App connection with GITHUB_APP_SLUG set, on GitLab a token of a bot user (a project or group access token, or a service account). It also needs the right to approve (GitHub: Pull requests write; GitLab: Developer or above).",
     options: [
       { value: "false", label: "Off" },
       { value: "true", label: "On" },
@@ -1776,10 +1777,27 @@ export function ConfigFields(props: {
     const id = `list-${name}`
     const error = errors[name]
     const fieldOff = locked(path) || off
+    // An approval list emptied in a repository is saved as [], replacing the
+    // inherited list; the reset button goes back to inheriting it.
+    const approvalList = isApprovalList(name) ? name : undefined
+    const cleared = approvalList !== undefined && form.clearedLists?.[approvalList] === true
+    const overridden = isRepo && approvalList !== undefined && (form.lists[name].length > 0 || cleared)
     // Only worth a hint when leaving it empty actually inherits something.
-    const hint = isRepo && fallback?.length ? ` ${emptyHint(path, fallback)}` : ""
+    const hint = isRepo && !cleared && fallback?.length ? ` ${emptyHint(path, fallback)}` : ""
     // A list here replaces the inherited one rather than adding to it.
     const replaces = isRepo && !disabled && form.lists[name].length > 0 && Boolean(fallback?.length)
+    const setList = (value: string[]) => {
+      const lists = { ...form.lists, [name]: value }
+      if (!approvalList || !isRepo) return props.onChange({ ...form, lists })
+      const { [approvalList]: _dropped, ...rest } = form.clearedLists ?? {}
+      // Taking the last entry off is a choice of its own: no entries here.
+      const clear = value.length === 0 && (form.lists[name].length > 0 || cleared)
+      props.onChange({ ...form, lists, clearedLists: clear ? { ...rest, [approvalList]: true } : rest })
+    }
+    const reset = () => {
+      const { [approvalList!]: _dropped, ...rest } = form.clearedLists ?? {}
+      props.onChange({ ...form, lists: { ...form.lists, [name]: [] }, clearedLists: rest })
+    }
     return (
       <Field data-disabled={fieldOff} data-invalid={error ? true : undefined}>
         <LabelRow effective={config && effective(path, at(config, path))}>
@@ -1787,11 +1805,20 @@ export function ConfigFields(props: {
           <Badge variant="outline" className="h-4 px-1.5 text-[0.65rem] font-normal">
             {info.match}
           </Badge>
+          {overridden && <Badge variant="secondary">Overridden</Badge>}
+          {overridden && (
+            <ResetButton
+              label={info.label}
+              hint={fallback?.length ? fallback.join(", ") : "nothing"}
+              onClick={reset}
+              disabled={fieldOff}
+            />
+          )}
         </LabelRow>
         <TagInput
           id={id}
           value={form.lists[name]}
-          onChange={(value) => props.onChange({ ...form, lists: { ...form.lists, [name]: value } })}
+          onChange={setList}
           placeholder={fallback?.length ? fallback.join(", ") : `e.g. ${info.placeholder}, then Enter`}
           disabled={fieldOff}
           aria-invalid={error ? true : undefined}
@@ -1802,6 +1829,13 @@ export function ConfigFields(props: {
         </FieldDescription>
         {replaces && (
           <FieldDescription className="text-xs">Replaces the inherited list: {fallback!.join(", ")}.</FieldDescription>
+        )}
+        {cleared && isRepo && form.lists[name].length === 0 && (
+          <FieldDescription className="text-xs">
+            {fallback?.length
+              ? `Saved as empty: the inherited list (${fallback.join(", ")}) does not apply here.`
+              : "Saved as empty, so a list added to the inherited settings later does not apply here."}
+          </FieldDescription>
         )}
         {error && <FieldError>{error}</FieldError>}
       </Field>

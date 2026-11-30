@@ -30,7 +30,11 @@ export function approvalPolicyReasons(approval: Config["output"]["approval"], ch
     // A rename counts on either side: moving a file out of a protected folder
     // changes that folder too.
     const file = change.files.find((f) => blocked(f.path) || (f.previousPath !== undefined && blocked(f.previousPath)));
-    if (file) reasons.push(`It changes ${file.path}, which needs a person's approval`);
+    if (file) {
+      // Names the side that matched: only the old path may be protected.
+      const path = blocked(file.path) ? file.path : `${file.previousPath} (renamed to ${file.path})`;
+      reasons.push(`It changes ${path}, which needs a person's approval`);
+    }
   }
   const author = change.author?.toLowerCase();
   const listed = (list: string[]) => author !== undefined && list.some((login) => login.toLowerCase() === author);
@@ -151,7 +155,7 @@ export function forgeApprovalDecision(provider: ForgeProvider, decision: Approva
 export function approvalBody(result: ReviewResult, decision: ApprovalDecision, targetUrl?: string): string {
   const link = targetUrl ? `\n\n[Review in Sentryward](${targetUrl})` : "";
   if (decision.action === "approve") {
-    const clean = result.findings.length ? `No findings at or above ${result.verdict.blockOn}` : "No findings";
+    const clean = result.findings.length ? "No blocking findings" : "No findings";
     return `Sentryward approves this change: ${clean}.${link}`;
   }
   const why = decision.reasons.join("; ");

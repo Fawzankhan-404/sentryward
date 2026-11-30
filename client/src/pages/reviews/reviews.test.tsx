@@ -1159,6 +1159,31 @@ describe("Review detail page", () => {
     expect(within(sidebar).getByText("It touches authorization")).toBeInTheDocument()
   })
 
+  // Sentryward's own checks decline too (no bot identity, a moved head), so
+  // the label does not blame the forge; the note says who declined and why.
+  it("labels a declined approval neutrally and shows the note", async () => {
+    const publication = {
+      inlinePosted: [],
+      inlineSkipped: 0,
+      inlineFailed: [],
+      summaryCommentId: "9",
+      statusState: null,
+      approval: {
+        action: "approve",
+        state: "refused",
+        reasons: [],
+        note: "The merge request moved to a newer commit during the review; the next review decides",
+      },
+      errors: [],
+    }
+    mockApi({ [`GET /api/reviews/${detail.id}`]: { review: { ...detail, publication } } })
+    renderWithProviders(<App />, { route: `/reviews/${detail.id}?view=overview` })
+
+    const sidebar = await screen.findByRole("complementary", { name: "Review details" })
+    expect(await within(sidebar).findByText("Approval: Not applied")).toBeInTheDocument()
+    expect(within(sidebar).getByText(/moved to a newer commit during the review/)).toBeInTheDocument()
+  })
+
   it("shows a request for changes already standing as one", async () => {
     const publication = {
       inlinePosted: [],

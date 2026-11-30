@@ -9,6 +9,7 @@ import { inlineSelection } from "../src/review/core/buckets.ts";
 import { publishes, publishReview, summaryPlacement, withInlineSelection } from "../src/review/publish/publisher.ts";
 import { commitStatus } from "../src/review/publish/status.ts";
 import { toMarkdown, walkthroughMarkdown } from "../src/review/render/markdown.ts";
+import { ApprovalWriteError, ForgeError } from "../src/review/forge/http.ts";
 import { makeChangeSet } from "./helpers/changeSet.ts";
 import { sampleResult } from "./helpers/result.ts";
 import { EVERY_OUTPUT } from "./helpers/output.ts";
@@ -153,11 +154,13 @@ function recordingPublisher(
     },
     setCommitStatus: async (_ref, status) => {
       calls.statuses.push(status);
+      calls.order.push("status");
     },
     setApproval: async (_ref, action) => {
       if (options.approval instanceof Error) throw options.approval;
       // Published after everything else, so the status must already be set.
       calls.approvals.push({ ...action, body: `${calls.statuses.length}:${action.body}` });
+      calls.order.push("approval");
       const held = action.holdLabels?.find((name) => forgeLabels.includes(name));
       if (held !== undefined) return { state: "unchanged", heldLabel: held };
       return options.approval ?? { state: action.action === "approve" ? "approved" : "withdrawn" };
@@ -255,7 +258,7 @@ describe("publishReview", () => {
       config: config(),
       postedFingerprints: new Set(),
     });
-    expect(calls.order).toEqual(["summary", "inline"]);
+    expect(calls.order).toEqual(["summary", "inline", "status"]);
 
     const alone = recordingPublisher();
     await publishReview({
@@ -265,7 +268,7 @@ describe("publishReview", () => {
       config: config({ output: { postSummary: false } }),
       postedFingerprints: new Set(),
     });
-    expect(alone.calls.order).toEqual(["comment", "inline"]);
+    expect(alone.calls.order).toEqual(["comment", "inline", "status"]);
   });
 
   it("skips findings already on the forge or in the database", async () => {
@@ -643,8 +646,9 @@ describe("publishReview approval", () => {
     });
     expect(calls.approvals).toHaveLength(1);
     expect(calls.approvals[0]!.body.startsWith("1:")).toBe(true);
+    expect(calls.order.at(-1)).toBe("approval");
     expect(calls.approvals[0]!.action).toBe("approve");
-    expect(calls.approvals[0]!.body).toContain("No findings at or above critical");
+    expect(calls.approvals[0]!.body).toContain("No blocking findings");
     expect(calls.approvals[0]!.body).toContain("http://sentryward/reviews/1");
     expect(publication.approval).toEqual({ action: "approve", state: "approved", reasons: [] });
     expect(publication.errors).toEqual([]);
@@ -681,7 +685,7 @@ describe("publishReview approval", () => {
     expect(first.approval).toEqual({ action: "approve", state: "refused", reasons: [], note: "own change" });
     expect(first.errors).toEqual([]);
 
-    const failing = recordingPublisher({ approval: new Error("403 Forbidden") });
+    const failing = recordingPublisher({ approval: new ForgeError(403, "Forbidden: token lacks pull_requests:write") });
     const second = await publishReview({
       publisher: failing.publisher,
       changeSet: makeChangeSet(),
@@ -689,11 +693,32 @@ describe("publishReview approval", () => {
       config: approving(),
       postedFingerprints: new Set(),
     });
-    expect(second.errors).toEqual(["Approval failed: 403 Forbidden"]);
+    // The forge's own text stays out of the record; its status says enough.
+    expect(second.errors).toEqual(["Approval failed: the forge answered 403"]);
     // The attempted action stays on record for a later skipped run.
     expect(second.approval).toEqual({ action: "approve", state: "failed", reasons: [] });
     expect(failing.calls.summaries).toHaveLength(1);
     expect(failing.calls.statuses).toHaveLength(1);
+  });
+
+  it("records Sentryward's own account of an approval failure, never the upstream text", async () => {
+    const failure = async (approval: Error, blocked = false) =>
+      (
+        await publishReview({
+          publisher: recordingPublisher({ approval }).publisher,
+          changeSet: makeChangeSet(),
+          result: blocked ? await sampleResult() : await passing(),
+          config: approving(),
+          postedFingerprints: new Set(),
+        })
+      ).errors;
+    const explained = new ApprovalWriteError("withdrawing it failed, so it still stands", new Error("502 <html>upstream</html>"));
+    expect(await failure(explained)).toEqual(["Approval failed: withdrawing it failed, so it still stands"]);
+    // A database error from the approval lock, or anything else unexplained.
+    expect(await failure(new Error('Invalid `prisma.$executeRaw()` invocation: lock timeout on "approval:repo"'))).toEqual([
+      "Approval failed: the forge could not be updated",
+    ]);
+    expect(await failure(new ForgeError(500, "Internal"), true)).toEqual(["Withdrawing the approval failed: the forge answered 500"]);
   });
 
   it("judges block_labels on the labels this run sets, not the ones fetched before", async () => {
@@ -714,7 +739,7 @@ describe("publishReview approval", () => {
     expect(publication.approval).toEqual({ action: "withdraw", state: "withdrawn", reasons: ['The change has the label "Large blast radius"'] });
 
     // A stale label this run takes off no longer holds the approval back.
-    const removed = recordingPublisher();
+    const removed = recordingPublisher({ forgeLabels: ["Large blast radius"] });
     const small = await publishReview({
       publisher: removed.publisher,
       changeSet: { ...makeChangeSet(), labels: ["Large blast radius"] },
@@ -722,6 +747,7 @@ describe("publishReview approval", () => {
       config: policy,
       postedFingerprints: new Set(),
     });
+    expect(removed.calls.labels[0]!.remove).toContain("Large blast radius");
     expect(small.approval?.state).toBe("approved");
   });
 
@@ -790,5 +816,26 @@ describe("publishReview approval", () => {
     });
     expect(publication.stopped).toBe(true);
     expect(calls.approvals).toEqual([]);
+  });
+
+  // beforeApproval waits for the change's approval lock, which a retarget
+  // webhook can hold; a cancel landing during that wait still stops the write.
+  it("is not sent when the job is cancelled while waiting for the approval lock", async () => {
+    const { publisher, calls } = recordingPublisher();
+    let cancelled = false;
+    const publication = await publishReview({
+      publisher,
+      changeSet: makeChangeSet(),
+      result: await passing(),
+      config: approving(),
+      postedFingerprints: new Set(),
+      proceed: async () => !cancelled,
+      beforeApproval: async () => {
+        cancelled = true;
+      },
+    });
+    expect(publication.stopped).toBe(true);
+    expect(calls.approvals).toEqual([]);
+    expect(calls.statuses).toHaveLength(1);
   });
 });

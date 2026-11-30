@@ -102,6 +102,27 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   lock (the run holds it until its job is stored, the delivery waits up to 8
   seconds and fails to be redelivered past that), so a delivery can no longer
   withdraw an approval a review of the new target gave while it was handled.
+  A run cancelled while it waits for that lock no longer writes its approval.
+  GitLab's diff listing is checked against the MR read again after it, as on
+  GitHub, so a diff GitLab recomputed meanwhile is neither reviewed nor cached
+  under the earlier diff refs. A failed review whose approval write also failed
+  now counts as the last review on record, so a later skipped run does not keep
+  an approval it decided to withdraw. The approval says "No blocking findings"
+  rather than naming a threshold that non-blocking tool findings can exceed.
+  A skipped run withdraws under the same lock, and only after checking that
+  its job is still current and the change has not moved since the skip was
+  decided. A run whose hold on the lock ran out checks the change again
+  before storing its job, and withdraws an approval given on a change that
+  moved. On GitLab, a review counts as covering the current target only if it
+  also saw the same diff start sha. A rename out of a blocked path names the
+  old path in the reason. The review record no longer copies forge response
+  text or database errors from a failed approval write; it gets Sentryward's
+  own explanation or the forge's status code. In the dashboard, a repository's
+  empty approval list is saved as empty (replacing the global list) instead of
+  reverting to inherit, with a reset button to inherit again; the approval
+  help names the bot identity each forge needs; a declined approval reads
+  "Not applied" instead of blaming the forge; and the settings page treats
+  approval as off when an older API sends no approval settings.
 
 - Requirement checks for linked issues. With `output.assess_linked_issues`
   on, the PR summary now splits each linked issue into its concrete

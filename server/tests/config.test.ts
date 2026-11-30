@@ -3,7 +3,11 @@ import { loadReviewConfig } from "../src/review/config/load.ts";
 import { parseRepoFile } from "../src/review/config/repoFile.ts";
 import { NO_APPROVED_AUTHOR, resolveConfig } from "../src/review/config/resolve.ts";
 import { DEFAULT_CONFIG, configOverrideSchema, configSchema, dashboardOverrideSchema, type ConfigOverride } from "../src/review/config/schema.ts";
+import type { ReviewResult } from "../src/review/core/models.ts";
 import type { ForgeAdapter } from "../src/review/forge/types.ts";
+import { approvalDecision } from "../src/review/publish/approve.ts";
+import { makeChangeSet } from "./helpers/changeSet.ts";
+import { sampleResult } from "./helpers/result.ts";
 
 describe("DEFAULT_CONFIG", () => {
   it("is itself a valid config", () => {
@@ -440,7 +444,7 @@ describe("parseRepoFile", () => {
     }
   });
 
-  it("lets the repository file tighten approval but never loosen it", () => {
+  it("lets the repository file tighten approval but never loosen it", async () => {
     const dashboard = { output: { approval: { enabled: true, when: "no_findings" as const, blockPaths: ["infra/**"], onlyAuthors: ["alice", "bob"] } } };
     const approval = (repoFile: ConfigOverride, global: ConfigOverride | undefined = dashboard) => resolveConfig({ global, repoFile });
 
@@ -458,6 +462,14 @@ describe("parseRepoFile", () => {
     expect(tighter.warnings).toEqual([]);
     const nobody = approval({ output: { approval: { onlyAuthors: ["carol"] } } });
     expect(nobody.config.output.approval.onlyAuthors).toEqual([NO_APPROVED_AUTHOR]);
+    // Whatever the sentinel is, a clean review by anyone on either list is
+    // not approved, where the dashboard alone would approve one by bob.
+    const sample = await sampleResult();
+    const clean: ReviewResult = { ...sample, status: "completed", findings: [], verdict: { verdict: "pass", blockOn: "critical", blocking: [] } };
+    expect(approvalDecision(approval({}).config, clean, { ...makeChangeSet(), author: "bob" })?.action).toBe("approve");
+    for (const author of ["bob", "carol", "alice"]) {
+      expect(approvalDecision(nobody.config, clean, { ...makeChangeSet(), author })?.action).toBe("withdraw");
+    }
     // Turning off what the dashboard turned on is a veto, which withdraws an
     // earlier approval; off on both sides is no veto, which leaves it alone.
     const vetoed = approval({ output: { approval: { enabled: false } } });

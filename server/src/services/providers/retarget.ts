@@ -83,7 +83,7 @@ async function settledForCurrentTarget(
     return (
       last !== null &&
       last.headSha === head.headSha &&
-      sameReviewedTarget(last, { baseSha: head.baseSha, baseRef: head.baseRef }) &&
+      sameReviewedTarget(last, { baseSha: head.baseSha, baseRef: head.baseRef, startSha: head.startSha }) &&
       settledApproval(last.publication)
     );
   } catch (err) {

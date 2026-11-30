@@ -63,7 +63,7 @@ function publicationText(publication: Publication, forge: string) {
 
 // "unchanged" means the forge already showed what this run decided: an
 // approval still standing, or none to withdraw.
-function approvalText(approval: NonNullable<Publication["approval"]>, forge: string) {
+function approvalText(approval: NonNullable<Publication["approval"]>) {
   switch (approval.state) {
     case "approved":
       return "Approved"
@@ -71,8 +71,10 @@ function approvalText(approval: NonNullable<Publication["approval"]>, forge: str
       return "Changes requested"
     case "withdrawn":
       return "Withdrawn"
+    // Declined by the forge or by Sentryward's own checks (no bot identity, a
+    // head that moved); the note says which and why.
     case "refused":
-      return `Refused by ${forge}`
+      return "Not applied"
     case "failed":
       return "Failed"
     default:
@@ -328,7 +330,7 @@ function PublicationCard({ publication, forge }: { publication: Publication; for
       <p>{publicationText(publication, forge)}</p>
       {publication.approval && (
         <div>
-          <p>Approval: {approvalText(publication.approval, forge)}</p>
+          <p>Approval: {approvalText(publication.approval)}</p>
           {[...publication.approval.reasons, ...(publication.approval.note ? [publication.approval.note] : [])].map((line) => (
             <p key={line} className="text-muted-foreground">
               {line}

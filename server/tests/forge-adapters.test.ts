@@ -724,7 +724,7 @@ describe("GitLabAdapter", () => {
       },
     ]);
     const current = await gl.getChangeHead("team/app", 7);
-    expect(current).toMatchObject({ headSha: "h", baseSha: "b", baseRef: "main", state: "open" });
+    expect(current).toMatchObject({ headSha: "h", baseSha: "b", baseRef: "main", startSha: "s", state: "open" });
     expect(current.liveHeadSha).toBeUndefined();
     // Pushed, but not diffed yet: the diff's head stays, the live one beside it.
     sha = "h2";
@@ -732,7 +732,9 @@ describe("GitLabAdapter", () => {
     // Just opened: GitLab has not computed the diff yet.
     refs = null;
     sha = "h";
-    expect(await gl.getChangeHead("team/app", 7)).toMatchObject({ headSha: "h", baseSha: "main" });
+    const undiffed = await gl.getChangeHead("team/app", 7);
+    expect(undiffed).toMatchObject({ headSha: "h", baseSha: "main" });
+    expect(undiffed.startSha).toBeUndefined();
   });
 
   it("marks the files as truncated when GitLab counted more than it listed", async () => {
@@ -772,6 +774,47 @@ describe("GitLabAdapter", () => {
     expect(lagging.forgeRef.headSha).toBe("h");
     expect(lagging.liveHeadSha).toBe("h2");
     expect((await adapter([mr("h"), diffs]).adapter.getChange("team/app", 7)).liveHeadSha).toBeUndefined();
+  });
+
+  // /diffs lists the MR's current diff version, so a new version between
+  // reading the MR and listing its diffs would pair new files with old refs.
+  describe("when the merge request's diff moves while it is listed", () => {
+    const mr = (head: string, times?: number) => ({
+      url: /\/merge_requests\/7$/,
+      body: { iid: 7, title: "t", state: "opened", sha: head, source_branch: "f", target_branch: "main", web_url: "w", diff_refs: { base_sha: "b", start_sha: "s", head_sha: head } },
+      ...(times ? { times } : {}),
+    });
+    const diffs = (path: string, times?: number) => ({
+      url: /\/merge_requests\/7\/diffs\?per_page=100$/,
+      body: [{ old_path: path, new_path: path, new_file: false, renamed_file: false, deleted_file: false, diff: PATCH }],
+      ...(times ? { times } : {}),
+    });
+
+    it("reads it again and neither returns nor caches the listing it moved under", async () => {
+      const cache = new ForgeCache();
+      // The first read sees h1, the listing is already h2's, and the MR is
+      // read again (h2) after it; the retry then agrees with itself.
+      const { adapter: gl } = adapter([mr("h1", 1), mr("h2"), diffs("new.ts", 1), diffs("newer.ts")]);
+      const change = await gl.getChange("team/app", 7, cache);
+      expect(change.forgeRef.headSha).toBe("h2");
+      expect(change.files.map((f) => f.path)).toEqual(["newer.ts"]);
+      // Only the verified listing (h2's) was cached.
+      expect(cache.size).toBe(1);
+    });
+
+    it("fails when it moves again on the retry", async () => {
+      const { adapter: gl } = adapter([mr("h1", 1), mr("h2", 1), mr("h3", 1), mr("h4"), diffs("a.ts")]);
+      await expect(gl.getChange("team/app", 7)).rejects.toThrow(/kept moving while its diffs were being read/);
+    });
+
+    // A source sha ahead of the diff refs is GitLab's diff lag, not a move:
+    // the listing still matches the refs it was read against.
+    it("accepts a listing when only the source sha moved", async () => {
+      const lagging = (sha: string, times?: number) => ({ ...mr("h"), body: { ...mr("h").body, sha }, ...(times ? { times } : {}) });
+      const { adapter: gl } = adapter([lagging("h", 1), lagging("h2"), diffs("a.ts")]);
+      const change = await gl.getChange("team/app", 7);
+      expect(change.forgeRef.headSha).toBe("h");
+    });
   });
 
   it("lists open merge requests by iid", async () => {
@@ -920,7 +963,8 @@ describe("GitLabAdapter", () => {
       ["a.ts", "modified", false],
       ["big.sql", "added", true],
     ]);
-    expect(calls.map((c) => c.url.replace(/^.*\/merge_requests\/7/, ""))).toEqual(["", "/diffs?per_page=100", "/changes"]);
+    // The MR is read again after the listing, to check it did not move under it.
+    expect(calls.map((c) => c.url.replace(/^.*\/merge_requests\/7/, ""))).toEqual(["", "/diffs?per_page=100", "/changes", ""]);
     expect(change.filesTruncated).toBeUndefined();
   });
 

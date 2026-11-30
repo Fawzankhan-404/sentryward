@@ -252,6 +252,21 @@ describe("toSettings", () => {
     expect(toSettings(saved, { ...back, choices: { ...back.choices, approval: INHERIT } }).output?.approval?.enabled).toBeUndefined()
   })
 
+  // A repository's [] replaces the workspace's list on the server, so it is
+  // not the same as inheriting and must survive a save.
+  it("keeps an explicitly empty approval list apart from inheriting it", () => {
+    const saved = { output: { approval: { blockPaths: [], onlyAuthors: ["alice"] } } }
+    const form = toForm(saved)
+    expect(form.lists.approvalBlockPaths).toEqual([])
+    expect(form.clearedLists).toEqual({ approvalBlockPaths: true })
+    expect(toSettings(saved, form)).toEqual(saved)
+    expect(isDirty(saved, form)).toBe(false)
+    // Reset to inherited: neither entries nor the empty list are saved.
+    expect(toSettings(saved, { ...form, clearedLists: {} })).toEqual({ output: { approval: { onlyAuthors: ["alice"] } } })
+    // The trigger skip lists keep treating empty as inheriting.
+    expect(toForm({ triggers: { skipAuthors: [] } }).clearedLists).toBeUndefined()
+  })
+
   it("reads the legacy trigger keys into the code review trigger and drops them on save", () => {
     expect(toForm({ triggers: { onPush: false } }).choices.review).toBe("manual")
     expect(toForm({ triggers: { drafts: true } }).choices.review).toBe("all")

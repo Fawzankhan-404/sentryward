@@ -18,7 +18,14 @@ export async function lockChange(
 
 export interface HeldLock {
   release(): Promise<void>;
+  // False once the hold ended without release(): its timeout rolled the
+  // transaction back, so another holder may have run meanwhile and whatever
+  // the lock was to guard has to be checked again.
+  held(): boolean;
 }
+
+// How long before Prisma's own timeout a hold stops counting as held.
+const HOLD_MARGIN_MS = 500;
 
 // The lock above, held across work that is not itself in the transaction (forge
 // calls, writes through the shared client) until release(). The transaction
@@ -36,8 +43,14 @@ export function holdChangeLock(
     let finish!: () => void;
     const finished = new Promise<void>((resolve) => (finish = resolve));
     let acquired = false;
+    let lost = false;
+    // Prisma times the transaction out from its start but only rejects once
+    // the callback returns, which a hold does at release(): the deadline is
+    // kept here too, with a margin for the time before the callback ran.
+    let deadline = Infinity;
     const done: Promise<void> = prisma.$transaction(
       async (tx) => {
+        deadline = Date.now() + options.timeoutMs - HOLD_MARGIN_MS;
         if (options.waitMs !== undefined) {
           await tx.$executeRaw`SELECT set_config('lock_timeout', ${`${Math.max(1, Math.round(options.waitMs))}ms`}, true)`;
         }
@@ -48,15 +61,20 @@ export function holdChangeLock(
             finish();
             await done.catch(() => undefined);
           },
+          held: () => !lost && Date.now() < deadline,
         });
         await finished;
       },
       { timeout: options.timeoutMs, maxWait: options.timeoutMs },
     );
     done.catch((err: unknown) => {
-      if (!acquired) rejectHeld(err);
+      if (!acquired) {
+        rejectHeld(err);
+        return;
+      }
       // A hold past its timeout was rolled back, which released the lock early.
-      else console.error("[lock] change lock %s:%s#%d ended before its release", scope, repositoryId, number, err);
+      lost = true;
+      console.error("[lock] change lock %s:%s#%d ended before its release", scope, repositoryId, number, err);
     });
   });
 }

@@ -3,6 +3,7 @@ import { resolveConfig } from "../src/review/config/resolve.ts";
 import type { ConfigOverride } from "../src/review/config/schema.ts";
 import type { ChangeSet, ReviewResult } from "../src/review/core/models.ts";
 import { approvalBody, approvalDecision, approvalManaged } from "../src/review/publish/approve.ts";
+import { sameReviewedTarget } from "../src/services/approvalRecord.ts";
 import { makeChangeSet } from "./helpers/changeSet.ts";
 import { sampleResult } from "./helpers/result.ts";
 
@@ -138,7 +139,11 @@ describe("approvalDecision", () => {
     const moved = change({
       files: [{ ...makeChangeSet().files[0]!, path: "src/main.tf", previousPath: "infra/main.tf", changeType: "renamed" }],
     });
-    expect(approvalDecision(policy, await passing(), moved)?.action).toBe("withdraw");
+    // The reason names the side that matched.
+    expect(approvalDecision(policy, await passing(), moved)).toEqual({
+      action: "withdraw",
+      reasons: ["It changes infra/main.tf (renamed to src/main.tf), which needs a person's approval"],
+    });
     expect(approvalDecision(policy, await passing(), change())?.action).toBe("approve");
   });
 
@@ -189,10 +194,30 @@ describe("approvalBody", () => {
   it("says why, with the link to the review", async () => {
     const result = await passing();
     expect(approvalBody(result, { action: "approve", reasons: [] }, "http://x")).toBe(
-      "Sentryward approves this change: No findings at or above critical.\n\n[Review in Sentryward](http://x)",
+      "Sentryward approves this change: No blocking findings.\n\n[Review in Sentryward](http://x)",
     );
     expect(approvalBody(await passing(false), { action: "approve", reasons: [] })).toBe("Sentryward approves this change: No findings.");
     expect(approvalBody(result, { action: "request_changes", reasons: ["a", "b"] })).toBe("Sentryward requests changes: a; b.");
     expect(approvalBody(result, { action: "withdraw", reasons: ["a"] })).toBe("Sentryward no longer approves this change: a.");
+  });
+});
+
+describe("sameReviewedTarget", () => {
+  const record = (change: object) => ({ baseSha: "b", result: { change: { baseRef: "main", ...change } } });
+
+  it("needs the same base commit and target branch", () => {
+    expect(sameReviewedTarget(record({ provider: "github" }), { baseSha: "b", baseRef: "main" })).toBe(true);
+    expect(sameReviewedTarget(record({ provider: "github" }), { baseSha: "b", baseRef: "release" })).toBe(false);
+    expect(sameReviewedTarget(record({ provider: "github" }), { baseSha: "b2", baseRef: "main" })).toBe(false);
+  });
+
+  // GitLab's diff start sha can move while the merge base and target branch
+  // stay; a record or a read without it is unverified.
+  it("also needs the same diff start sha on GitLab", () => {
+    const current = { baseSha: "b", baseRef: "main", startSha: "s" };
+    expect(sameReviewedTarget(record({ provider: "gitlab", startSha: "s" }), current)).toBe(true);
+    expect(sameReviewedTarget(record({ provider: "gitlab", startSha: "s0" }), current)).toBe(false);
+    expect(sameReviewedTarget(record({ provider: "gitlab" }), current)).toBe(false);
+    expect(sameReviewedTarget(record({ provider: "gitlab", startSha: "s" }), { baseSha: "b", baseRef: "main" })).toBe(false);
   });
 });

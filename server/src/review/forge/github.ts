@@ -2,7 +2,7 @@ import type { DirListing } from "../context/gather.ts";
 import { markersIn, SUMMARY_MARKER, withoutDescriptionBlock } from "../core/markers.ts";
 import type { ChangedFile, ChangeSet, ChangeType, ForgeRef, IssueContext } from "../core/models.ts";
 import { toChangedFile } from "../diff/parse.ts";
-import { ForgeError, ForgeHttp, isAmbiguousWriteError, isNotFound, linkHeaderNext, type FetchLike } from "./http.ts";
+import { ApprovalWriteError, ForgeError, ForgeHttp, isAmbiguousWriteError, isNotFound, linkHeaderNext, type FetchLike } from "./http.ts";
 import { cacheKey, cached, type ForgeCache } from "./cache.ts";
 import { githubApiBase } from "./githubApp.ts";
 import { closingIssueNumbers, MAX_CANDIDATE_ISSUES } from "./issues.ts";
@@ -290,10 +290,6 @@ const BASE_MOVED: ApprovalOutcome = {
 
 // The pull request's head or base moved while its files were listed.
 class PullMovedError extends Error {}
-
-function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
 
 // Whether the pull request still is what the review saw: its head, and the
 // base its diff and the repository's policy were read against.
@@ -857,7 +853,7 @@ export class GitHubAdapter implements ForgeAdapter, ForgePublisher, ForgeHooks, 
             : "Sentryward withdrew this approval: a later review asked for changes, and the pull request moved on before they could be requested.",
         );
       } catch (err) {
-        throw new Error(`The pull request moved during the review, and withdrawing the earlier approval failed, so it still stands: ${errorText(err)}`);
+        throw new ApprovalWriteError(`The pull request moved during the review, and withdrawing the earlier approval failed, so it still stands`, err);
       }
       return { ...moved, state: "withdrawn" };
     }
@@ -916,7 +912,7 @@ export class GitHubAdapter implements ForgeAdapter, ForgePublisher, ForgeHooks, 
       try {
         await this.dismissReviews(pulls, [posted, ...earlier], `Sentryward withdrew this approval: the pull request has the label "${label}".`);
       } catch (err) {
-        throw new Error(`The pull request got the label "${label}" while it was being approved, and withdrawing the approval failed, so it still stands: ${errorText(err)}`);
+        throw new ApprovalWriteError(`The pull request got the label "${label}" while it was being approved, and withdrawing the approval failed, so it still stands`, err);
       }
       return { state: "withdrawn", heldLabel: label };
     }
@@ -925,7 +921,7 @@ export class GitHubAdapter implements ForgeAdapter, ForgePublisher, ForgeHooks, 
       // failure here throws rather than returning a note, so the review
       // shows an error: either the check failed, or the review stands on
       // commits it never saw.
-      const why = unconfirmed !== undefined ? `the pull request could not be re-read (${errorText(unconfirmed)})` : "the pull request moved on during the review";
+      const why = unconfirmed !== undefined ? "the pull request could not be re-read" : "the pull request moved on during the review";
       // A moved base queues no review, so earlier approvals are withdrawn
       // with this one, as before the write. A push queues its own review,
       // which decides about them. A request for changes always takes them
@@ -941,10 +937,10 @@ export class GitHubAdapter implements ForgeAdapter, ForgePublisher, ForgeHooks, 
             : "Sentryward withdrew this review: the pull request moved on during the review, or could not be checked.",
         );
       } catch (err) {
-        throw new Error(`The ${noun} could not be confirmed because ${why}, and withdrawing it failed, so it still stands: ${errorText(err)}`);
+        throw new ApprovalWriteError(`The ${noun} could not be confirmed because ${why}, and withdrawing it failed, so it still stands`, ...(unconfirmed !== undefined ? [unconfirmed] : []), err);
       }
       if (unconfirmed !== undefined) {
-        throw new Error(`Could not confirm the pull request was still at the reviewed commits, so the ${noun} was withdrawn: ${errorText(unconfirmed)}`);
+        throw new ApprovalWriteError(`Could not confirm the pull request was still at the reviewed commits, so the ${noun} was withdrawn`, unconfirmed);
       }
       if (!approve) return { ...after!, state: "withdrawn" };
       return withEarlier.length ? { ...BASE_MOVED, state: "withdrawn" } : after!;
@@ -967,8 +963,10 @@ export class GitHubAdapter implements ForgeAdapter, ForgePublisher, ForgeHooks, 
     try {
       reviews = await this.http.paginate<GhReview>(`${pulls}/reviews?per_page=100`, linkHeaderNext);
     } catch (err) {
-      throw new Error(
-        `Posting the review decision gave no clear answer (${errorText(writeError)}), and checking whether it landed failed, so it may stand unchecked: ${errorText(err)}`,
+      throw new ApprovalWriteError(
+        "Posting the review decision gave no clear answer, and checking whether it landed failed, so it may stand unchecked",
+        writeError,
+        err,
       );
     }
     return reviews

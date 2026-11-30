@@ -18,6 +18,9 @@ export interface ChangeHead {
   baseSha: string;
   // The target branch, when the forge says.
   baseRef?: string;
+  // GitLab's diff start sha (diff_refs.start_sha), once the MR is diffed: it
+  // can move while the merge base and target branch stay the same.
+  startSha?: string;
   // As ChangeSet.liveHeadSha: set when the source branch has moved past the
   // diff headSha describes (GitLab only).
   liveHeadSha?: string;

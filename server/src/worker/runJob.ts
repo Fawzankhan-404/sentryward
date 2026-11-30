@@ -10,7 +10,7 @@ import { priceUsage } from "../review/core/pricing/pricing.ts";
 import type { ContextSource } from "../review/context/gather.ts";
 import { cacheKey, cached, forgeCache, type ForgeCache } from "../review/forge/cache.ts";
 import { ForgeError } from "../review/forge/http.ts";
-import type { CommitStatus } from "../review/forge/types.ts";
+import type { ChangeHead, CommitStatus, ForgeAdapter, ForgePublisher } from "../review/forge/types.ts";
 import { searchTerms } from "../review/forge/issues.ts";
 import {
   abortableGenerate,
@@ -30,7 +30,7 @@ import {
 import type { WalkthroughIssues } from "../review/llm/walkthrough.ts";
 import { runReview } from "../review/pipeline.ts";
 import { verifies } from "../review/validate/verify.ts";
-import { publishes, publishReview, resolvesThreads } from "../review/publish/publisher.ts";
+import { publishes, publishReview, resolvesThreads, type Publication } from "../review/publish/publisher.ts";
 import { pendingStatus } from "../review/publish/status.ts";
 import { summarize } from "../review/render/json.ts";
 import { cancelledMarkdown, progressMarkdown } from "../review/render/progress.ts";
@@ -101,11 +101,60 @@ export interface RunJobDeps {
   // How long to wait, one entry per retry, for the forge to diff a push it
   // already shows (GitLab, ChangeSet.liveHeadSha); absent means no waiting.
   diffWaitMs?: number[];
+  // How long a run may hold the approval lock; defaults to APPROVAL_LOCK_MS.
+  approvalLockMs?: number;
 }
 
 // Bounds how long a run holds the change's approval lock (the approval write
 // and storing the job); past it the lock is let go rather than block webhooks.
 const APPROVAL_LOCK_MS = 120_000;
+// A skipped run's withdrawal waits this long for the lock (a run storing its
+// approval, or a retarget webhook), then gives up: whoever holds it is
+// deciding the approval right then.
+const SKIP_APPROVAL_LOCK_WAIT_MS = 30_000;
+const SKIP_APPROVAL_LOCK_MS = 60_000;
+
+const LOCK_LOST_REASON = "The change moved while the approval was being given, after the approval lock ran out";
+
+// An approval this run gave (or found standing) while it may no longer have
+// held the approval lock: kept only when the forge still shows the diff it
+// reviewed, otherwise withdrawn, and the publication updated to say so.
+async function recheckApproval(
+  forge: Pick<ForgeAdapter, "getChangeHead"> & Pick<ForgePublisher, "setApproval">,
+  project: string,
+  number: number,
+  changeSet: ChangeSet,
+  publication: Publication,
+): Promise<void> {
+  const approval = publication.approval;
+  if (approval?.action !== "approve" || (approval.state !== "approved" && approval.state !== "unchanged")) return;
+  const head = await forge.getChangeHead(project, number).catch(() => undefined);
+  if (head && head.liveHeadSha === undefined && stillAsSeen(head, changeSet)) return;
+  try {
+    const outcome = await forge.setApproval(changeSet.forgeRef, {
+      action: "withdraw",
+      approvalsOnly: true,
+      body: "Sentryward withdrew this approval: the change moved while it was being given. Rerun the review to decide on an approval.",
+    });
+    publication.approval = { action: "withdraw", state: outcome.state, reasons: [LOCK_LOST_REASON] };
+  } catch (err) {
+    console.error(`[worker] could not withdraw an approval given after its lock ran out`, err);
+    publication.approval = { action: "withdraw", state: "failed", reasons: [LOCK_LOST_REASON] };
+    publication.errors.push("Approval failed: the approval could not be checked again after its lock ran out");
+  }
+}
+
+// Whether the forge still shows the change as `changeSet` saw it: the same
+// source head (the live one, when GitLab has not diffed it yet), base commit,
+// target branch and, on GitLab, diff start sha.
+function stillAsSeen(head: ChangeHead, changeSet: ChangeSet): boolean {
+  return (
+    (head.liveHeadSha ?? head.headSha) === (changeSet.liveHeadSha ?? changeSet.forgeRef.headSha) &&
+    head.baseSha === changeSet.forgeRef.baseSha &&
+    head.baseRef === changeSet.baseRef &&
+    (head.startSha === undefined || head.startSha === changeSet.forgeRef.startSha)
+  );
+}
 
 const defaultDeps: RunJobDeps = {
   adapterFor: adapterForConnection,
@@ -348,7 +397,18 @@ async function runClaimedJob(job: ReviewJob, deps: RunJobDeps, progress: Progres
   if (skip) {
     // An earlier approval must not carry over to commits this run will not
     // review. A trial posts nothing, so it touches no approval either.
-    if (!job.trial) await withdrawStaleApproval(forge, job, config, changeSet, skip);
+    if (!job.trial) {
+      await withdrawStaleApproval(forge, job, config, changeSet, skip, {
+        hold: () =>
+          holdChangeLock("approval", repo.id, job.number, { timeoutMs: SKIP_APPROVAL_LOCK_MS, waitMs: SKIP_APPROVAL_LOCK_WAIT_MS }),
+        // A run cancelled or overtaken while it waited speaks for nothing,
+        // and a change that moved is a newer push's (its own job decides) or
+        // a retarget's (its webhook withdraws).
+        current: async () =>
+          (await claimState(job.id, job.attempts)) === "owned" &&
+          stillAsSeen(await forge.getChangeHead(repo.fullPath, job.number), changeSet),
+      });
+    }
     const finishSkipped = () =>
       complete(job.id, job.attempts, {
         status: "skipped",
@@ -708,7 +768,7 @@ async function runClaimedJob(job: ReviewJob, deps: RunJobDeps, progress: Progres
         // the claim is checked before each step instead.
         proceed: ownsClaim,
         beforeApproval: async () => {
-          approvalLock = await holdChangeLock("approval", repo.id, job.number, { timeoutMs: APPROVAL_LOCK_MS });
+          approvalLock = await holdChangeLock("approval", repo.id, job.number, { timeoutMs: deps.approvalLockMs ?? APPROVAL_LOCK_MS });
         },
       });
       if (publication.summaryCommentId) summaryPosted = true;
@@ -735,6 +795,20 @@ async function runClaimedJob(job: ReviewJob, deps: RunJobDeps, progress: Progres
         await cancel(true);
         return;
       }
+    }
+
+    // The hold ran out before the job could be stored: a retarget webhook may
+    // have read the change and the record meanwhile, and decided without this
+    // run's approval. The lock is taken again and the approval checked against
+    // the change as it stands, so the record stored below is true of it.
+    if (approvalLock && !approvalLock.held()) {
+      console.error(`[worker] approval lock for job ${job.id} ran out before the job was stored; checking the approval again`);
+      await approvalLock.release();
+      approvalLock = await holdChangeLock("approval", repo.id, job.number, { timeoutMs: deps.approvalLockMs ?? APPROVAL_LOCK_MS }).catch((err: unknown) => {
+        console.error(`[worker] could not lock the approval for job ${job.id} again`, err);
+        return undefined;
+      });
+      if (publication) await recheckApproval(forge, repo.fullPath, job.number, changeSet, publication);
     }
 
     // A review that ran but could not be fully published is partial: the result

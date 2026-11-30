@@ -11,20 +11,37 @@ export interface LastReview {
   publication: unknown;
 }
 
+// How many of the change's latest rows are looked through for one that counts.
+// Past that, no record is found, which withdraws: the safe side.
+const RECENT_ROWS = 10;
+
 // The most recent published review of the change. A trial never published, so
-// it never approved; `excludeJobId` leaves out the run asking.
-export function lastPublishedReview(repositoryId: string, number: number, excludeJobId?: string): Promise<LastReview | null> {
-  return prisma.reviewJob.findFirst({
+// it never approved; `excludeJobId` leaves out the run asking. A failed review
+// counts only when it recorded an approval decision (publishing ran, and its
+// approval write may have failed too): that decision is newer than any approval
+// before it. A failure before publishing (no publication) says nothing about
+// the approval and must not hide the review that settled it.
+export async function lastPublishedReview(repositoryId: string, number: number, excludeJobId?: string): Promise<LastReview | null> {
+  const rows = await prisma.reviewJob.findMany({
     where: {
       repositoryId,
       number,
-      status: { in: ["completed", "partial"] },
+      status: { in: ["completed", "partial", "failed"] },
       ...(excludeJobId ? { id: { not: excludeJobId } } : {}),
       trial: false,
     },
     orderBy: { finishedAt: "desc" },
-    select: { headSha: true, baseSha: true, result: true, publication: true },
+    take: RECENT_ROWS,
+    select: { status: true, headSha: true, baseSha: true, result: true, publication: true },
   });
+  const row = rows.find((candidate) => candidate.status !== "failed" || recordedApproval(candidate.publication));
+  if (!row) return null;
+  const { status: _status, ...last } = row;
+  return last;
+}
+
+function recordedApproval(publication: unknown): boolean {
+  return (publication as { approval?: unknown } | null)?.approval != null;
 }
 
 // Whether a review's publication shows it set the approval at its head: it
@@ -54,16 +71,23 @@ export function decidedAgainst(publication: unknown): boolean {
 
 // Whether the last review saw the base commit and target branch the change has
 // now. Anything missing on either side counts as unverified, never as a match.
+// A GitLab review also has to have seen the diff's start sha: it can move while
+// the merge base and target branch stay the same, and its approvals are checked
+// against it (forge/gitlab.ts).
 export function sameReviewedTarget(
   last: Pick<LastReview, "baseSha" | "result">,
-  current: { baseSha: string; baseRef?: string | undefined },
+  current: { baseSha: string; baseRef?: string | undefined; startSha?: string | undefined },
 ): boolean {
-  const baseRef = (last.result as { change?: { baseRef?: unknown } } | null)?.change?.baseRef;
+  const change = (last.result as { change?: { baseRef?: unknown; provider?: unknown; startSha?: unknown } } | null)?.change;
+  const sameStart =
+    change?.provider !== "gitlab" ||
+    (typeof change.startSha === "string" && current.startSha !== undefined && change.startSha === current.startSha);
   return (
     last.baseSha !== null &&
     last.baseSha === current.baseSha &&
-    typeof baseRef === "string" &&
+    typeof change?.baseRef === "string" &&
     current.baseRef !== undefined &&
-    baseRef === current.baseRef
+    change.baseRef === current.baseRef &&
+    sameStart
   );
 }

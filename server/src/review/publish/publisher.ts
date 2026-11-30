@@ -1,6 +1,7 @@
 import type { Config } from "../config/schema.ts";
 import type { ChangeSet, ReviewResult } from "../core/models.ts";
 import type { ApprovalAction, ApprovalState, ForgePublisher, PostedComment } from "../forge/types.ts";
+import { ApprovalWriteError, ForgeError } from "../forge/http.ts";
 import { inlineLimits, inlineSelection } from "../core/buckets.ts";
 import { WALKTHROUGH_MARKER, withDescriptionSummary } from "../core/markers.ts";
 import { descriptionSummaryBlock, toMarkdown, walkthroughMarkdown, walkthroughOptions } from "../render/markdown.ts";
@@ -60,6 +61,20 @@ export interface Publication {
 
 function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+// The review record says what failed in Sentryward's words: the error itself
+// can carry forge response text or database details (the approval lock), so
+// it goes to the log. The record gets the adapter's own account of a failure
+// it explains (whether an approval may still stand), a forge's status code,
+// or a fixed message.
+function approvalFailure(action: ApprovalAction["action"], err: unknown): string {
+  console.error("[publish] approval step failed", err);
+  const what =
+    action === "approve" ? "Approval failed" : action === "request_changes" ? "Requesting changes failed" : "Withdrawing the approval failed";
+  if (err instanceof ApprovalWriteError) return `${what}: ${err.safeMessage}`;
+  if (err instanceof ForgeError && err.status > 0) return `${what}: the forge answered ${err.status}`;
+  return `${what}: the forge could not be updated`;
 }
 
 // Inline comments, the summary, the commit status and the approval are published
@@ -226,6 +241,9 @@ export async function publishReview(input: PublishInput): Promise<Publication> {
     const holdLabels = config.output.approval.blockLabels;
     try {
       await input.beforeApproval?.();
+      // The lock wait above can be long (a retarget webhook holds it), and the
+      // job may have been cancelled or superseded meanwhile.
+      if (await halted()) return publication;
       const outcome = await publisher.setApproval(ref, {
         action: action.action,
         body: approvalBody(result, action, input.targetUrl),
@@ -240,7 +258,7 @@ export async function publishReview(input: PublishInput): Promise<Publication> {
       // The attempted action is kept: a later skipped run must not keep an
       // approval this review decided to withdraw (worker/staleApproval.ts).
       publication.approval = { action: action.action, state: "failed", reasons: action.reasons };
-      publication.errors.push(`Approval failed: ${message(err)}`);
+      publication.errors.push(approvalFailure(action.action, err));
     }
   }
 
