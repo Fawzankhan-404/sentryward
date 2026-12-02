@@ -58,6 +58,11 @@ function sameProblem(a: Finding, b: Finding): boolean {
 // keyed by the kept report's fingerprint.
 export type Contributors = Map<string, Set<string | undefined>>;
 
+export function disjoint(a: ReadonlySet<string | undefined>, b: ReadonlySet<string | undefined>): boolean {
+  for (const pass of a) if (b.has(pass)) return false;
+  return true;
+}
+
 export interface LensMerge {
   findings: Finding[];
   merged: number;
@@ -73,9 +78,25 @@ export interface LensMerge {
 // keeps its claim only if its twin made one too, or a refuted claim would
 // drop a problem the twin reported without one. Shared with the model step
 // (dedupeAcrossLenses.ts), so both merge the same way.
+//
+// The merged report keeps an anchor fingerprint, not necessarily the stronger
+// report's: the general pass's when it is behind either side, otherwise the
+// lower of the two. Which report is stronger, and whether the model groups
+// them at all, can change from run to run; the general pass's report is the
+// one a rerun most likely makes again, alone or merged. So a rerun keeps the
+// finding's thread open instead of resolving it and posting the bug again,
+// and a dismissal recorded on the merged finding still matches.
 export function mergeInto(kept: Finding[], passes: Set<string | undefined>[], index: number, finding: Finding, from: Set<string | undefined>): void {
-  kept[index] = mergeDuplicate(kept[index]!, finding);
+  const current = kept[index]!;
+  const anchor = anchorFingerprint(current.fingerprint, passes[index]!, finding.fingerprint, from);
+  kept[index] = { ...mergeDuplicate(current, finding), fingerprint: anchor };
   for (const pass of from) passes[index]!.add(pass);
+}
+
+function anchorFingerprint(a: string, aPasses: ReadonlySet<string | undefined>, b: string, bPasses: ReadonlySet<string | undefined>): string {
+  if (aPasses.has(undefined)) return a;
+  if (bPasses.has(undefined)) return b;
+  return a < b ? a : b;
 }
 
 // Kept reports tagged with a lens that the general pass also made: the general
@@ -92,19 +113,24 @@ export function sharedWithGeneral(kept: Finding[], passes: Set<string | undefine
 // the cap that follows expects. `shared` is sharedWithGeneral's set, and
 // `contributors` says which passes each kept report stands for, for the model
 // step that merges the rewordings too different for titles to match.
-export function mergeAcrossLenses(findings: Finding[]): LensMerge {
-  const ordered = [...findings].sort((a, b) => Number(a.reviewer !== undefined) - Number(b.reviewer !== undefined));
+// `reported` (validateFindings' `passes`) names every pass behind each
+// finding already merged by fingerprint; without it, a finding stands for its
+// own reviewer alone.
+export function mergeAcrossLenses(findings: Finding[], reported?: ReadonlyMap<string, ReadonlySet<string | undefined>>): LensMerge {
+  const own = (finding: Finding): Set<string | undefined> => new Set(reported?.get(finding.fingerprint) ?? [finding.reviewer]);
+  const ordered = findings.map((finding) => ({ finding, from: own(finding) }));
+  ordered.sort((a, b) => Number(!a.from.has(undefined)) - Number(!b.from.has(undefined)));
   const kept: Finding[] = [];
   const passes: Set<string | undefined>[] = [];
   let merged = 0;
-  for (const finding of ordered) {
-    const index = kept.findIndex((other, i) => !passes[i]!.has(finding.reviewer) && sameProblem(other, finding));
+  for (const { finding, from } of ordered) {
+    const index = kept.findIndex((other, i) => disjoint(passes[i]!, from) && sameProblem(other, finding));
     if (index === -1) {
       kept.push(finding);
-      passes.push(new Set([finding.reviewer]));
+      passes.push(from);
       continue;
     }
-    mergeInto(kept, passes, index, finding, new Set([finding.reviewer]));
+    mergeInto(kept, passes, index, finding, from);
     merged += 1;
   }
   // Both before sorting, which reorders `kept` but not `passes`.

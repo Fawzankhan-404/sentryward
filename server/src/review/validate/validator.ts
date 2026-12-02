@@ -52,6 +52,12 @@ export interface ModelValidationResult extends ValidationResult {
   // lines it replaces (the finding was kept). Keys, not a count: later stages
   // still drop findings, and only published ones should be counted.
   noopStripped: Set<string>;
+  // Every pass (`reviewer`, undefined for the general pass) whose report was
+  // kept or folded into each fingerprint. The cross-pass merges need all of
+  // them, not just the kept report's: a pass already behind a finding must
+  // not merge a second report into it, and a specialist report the general
+  // pass also made is exempt from the specialist's own limit.
+  passes: Map<string, Set<string | undefined>>;
 }
 
 // Survives demotion, which changes kind and so the fingerprint.
@@ -166,6 +172,7 @@ export function validateFindings(
   let demoted = 0;
   const noopStripped = new Set<string>();
   const kept = new Map<string, Finding>();
+  const passes = new Map<string, Set<string | undefined>>();
 
   for (const candidate of raw) {
     let start = Math.round(candidate.startLine);
@@ -298,13 +305,14 @@ export function validateFindings(
     const existing = kept.get(finding.fingerprint);
     if (existing) drop("duplicate");
     kept.set(finding.fingerprint, existing ? mergeDuplicate(existing, finding) : finding);
+    passes.set(finding.fingerprint, new Set([...(passes.get(finding.fingerprint) ?? []), finding.reviewer]));
   }
 
   const sorted = [...kept.values()].sort(compareFindings);
-  if (options.cap === false) return { findings: sorted, dropped, demoted, noopStripped };
+  if (options.cap === false) return { findings: sorted, dropped, demoted, noopStripped, passes };
   const capped = capFindings(sorted, config.review.maxFindings);
   if (capped.overLimit > 0) dropped.over_limit = capped.overLimit;
-  return { findings: capped.findings, dropped, demoted, noopStripped };
+  return { findings: capped.findings, dropped, demoted, noopStripped, passes };
 }
 
 // At most a custom reviewer's maxFindings of its findings, the most severe

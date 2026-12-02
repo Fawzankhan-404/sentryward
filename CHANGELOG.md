@@ -924,9 +924,12 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   model when verification is on, the review model when it is off.
   Reports from one pass are still never merged, the stronger report is kept,
   and a failed check keeps them all with a warning. The call's usage and audit
-  log entries are filed under `verify`, and it runs for custom reviewers too and even when
-  `review.verify` is off; groups ranked too far below `max_findings` to reach
-  it are not checked. A missing-test, docs or style report is never merged
+  log entries are filed under `verify`, and it runs for custom reviewers too
+  and even when `review.verify` is off; unless a custom reviewer sets its own
+  `max_findings`, groups ranked too far below `max_findings` to reach it are
+  not checked. A merged report keeps the general pass's fingerprint (or the
+  lower of the two), so a rerun does not post it again, and a pass already
+  behind a finding never has a second report merged into it. A missing-test, docs or style report is never merged
   with a report of another category. A merged report keeps its claim only if
   both reports made one, so a refuted claim no longer drops a problem its twin
   reported without one, and it keeps the team rule either report was filed

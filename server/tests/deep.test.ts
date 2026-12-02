@@ -13,6 +13,7 @@ import type { GenerateRequest } from "../src/review/llm/providers.ts";
 import { ModelCallError } from "../src/review/llm/providers.ts";
 import { USER_PROMPT_ALLOWANCE, runReview } from "../src/review/pipeline.ts";
 import { mergeAcrossLenses, titleOverlap } from "../src/review/validate/lensDedupe.ts";
+import { validateFindings } from "../src/review/validate/validator.ts";
 import { APP_PATCH, makeChangeSet } from "./helpers/changeSet.ts";
 import { fakeModel, modelFinding } from "./helpers/model.ts";
 
@@ -602,7 +603,8 @@ describe("mergeAcrossLenses", () => {
     expect(tie.findings.map((f) => f.fingerprint)).toEqual(["g"]);
 
     const stronger = mergeAcrossLenses([finding({ fingerprint: "g" }), finding({ reviewer: "tests", severity: "critical", fingerprint: "s" })]);
-    expect(stronger.findings.map((f) => f.fingerprint)).toEqual(["s"]);
+    // The stronger report, under the general pass's fingerprint.
+    expect(stronger.findings.map((f) => [f.reviewer, f.severity, f.fingerprint])).toEqual([["tests", "critical", "g"]]);
   });
 
   it("never merges two reports from one pass, even after another pass's report replaced the first", () => {
@@ -613,7 +615,31 @@ describe("mergeAcrossLenses", () => {
       finding({ reviewer: "naming", title: "b overflows for very large a", fingerprint: "a2" }),
     ]);
     expect(result.merged).toBe(2);
-    expect(result.findings.map((f) => f.fingerprint)).toEqual(["b1", "a2"]);
+    expect(result.findings.map((f) => [f.reviewer, f.fingerprint])).toEqual([
+      ["tests", "g"],
+      ["naming", "a2"],
+    ]);
+  });
+
+  it("records every pass behind a finding merged by fingerprint", () => {
+    const changeSet = makeChangeSet();
+    const { findings, passes } = validateFindings([modelFinding(), { ...modelFinding(), reviewer: "tests" }], changeSet, changeSet.files, config());
+    expect(findings).toHaveLength(1);
+    expect([...passes.get(findings[0]!.fingerprint)!]).toEqual([undefined, "tests"]);
+  });
+
+  it("never merges a pass's second report into a finding that pass is already behind", () => {
+    // The general and tests reports were one fingerprint, kept as the general
+    // one; the tests pass's other report must not fold into it.
+    const reported = new Map([["g", new Set([undefined, "tests"])]]);
+    const result = mergeAcrossLenses(
+      [finding({ fingerprint: "g" }), finding({ reviewer: "tests", title: "b overflows for very large a", fingerprint: "s" })],
+      reported,
+    );
+    expect(result.merged).toBe(0);
+    // A specialist report the general pass also made is exempt from its limit.
+    const kept = mergeAcrossLenses([finding({ reviewer: "tests", fingerprint: "s" })], new Map([["s", new Set([undefined, "tests"])]]));
+    expect([...kept.shared]).toEqual(["s"]);
   });
 
   it("keeps a claim only when both merged reports made one", () => {

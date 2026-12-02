@@ -152,9 +152,12 @@ describe("dedupeAcrossLenses", () => {
     expect(requests).toHaveLength(1);
     expect(requests[0]!.prompt).toContain("A running draft can overwrite a privacy decision.");
     expect(deduped.merged).toBe(3);
-    expect(deduped.findings.map((f) => f.fingerprint)).toEqual(["i"]);
+    // The invariants report is the stronger one, but the merged finding keeps
+    // the general pass's fingerprint, so a rerun that merges differently
+    // still reports it under the same one.
+    expect(deduped.findings.map((f) => [f.fingerprint, f.reviewer])).toEqual([["g", "invariants"]]);
     // The general pass reported it too, so no lens's own limit may drop it.
-    expect([...deduped.shared]).toEqual(["i"]);
+    expect([...deduped.shared]).toEqual(["g"]);
     expect(deduped.usage.map((u) => u.purpose)).toEqual(["verify"]);
   });
 
@@ -193,7 +196,7 @@ describe("dedupeAcrossLenses", () => {
     const strong = finding({ reviewer: "naming", title: "Outcome is lost", body: "plain", confidence: 0.95, fingerprint: "n" });
     const deduped = await run([rule, strong], { groups: [[0, 1]] }).result;
     expect(deduped.findings).toHaveLength(1);
-    expect(deduped.findings[0]).toMatchObject({ fingerprint: "n", source: "rule", ruleId: "no-overwrite" });
+    expect(deduped.findings[0]).toMatchObject({ reviewer: "naming", fingerprint: "g", source: "rule", ruleId: "no-overwrite" });
   });
 
   it("never shows the model a missing-test report beside a defect, so it cannot merge them", async () => {
@@ -242,6 +245,44 @@ describe("dedupeAcrossLenses", () => {
     const deduped = await run([general, sibling, repeat], { groups: [[0, 1], [0, 2]] }).result;
     expect(deduped.merged).toBe(1);
     expect(deduped.findings.map((f) => f.fingerprint).sort()).toEqual(["g", "g2"]);
+  });
+
+  it("never asks about a pass's report beside a finding that pass is already behind", async () => {
+    const lensed = mergeAcrossLenses([general, naming], new Map([["g", new Set([undefined, "naming"])]]));
+    const model = fakeModel({ finding_duplicates: { groups: [[0, 1]] } });
+    const deduped = await dedupeAcrossLenses({
+      findings: lensed.findings,
+      contributors: lensed.contributors,
+      generate: model.generate,
+      config,
+      concurrency: 1,
+      maxFindings: config.review.maxFindings,
+    });
+    expect(model.requests).toHaveLength(0);
+    expect(deduped.findings).toHaveLength(2);
+  });
+
+  it("checks every group when a reviewer has its own limit, as that cap can lift any group", async () => {
+    const top = Array.from({ length: 4 }, (_, i) =>
+      finding({ severity: "critical", startLine: 1000 * (i + 1), endLine: 1000 * (i + 1), title: `Top ${i}`, body: "plain", fingerprint: `t${i}` }),
+    );
+    const limited = resolveConfig({ global: { reviewers: [{ id: "docs", name: "Docs", instructions: "Docs.", maxFindings: 1 }] } }).config;
+    const checked = run([...top, general, naming], { groups: [[0, 1]] }, 2, limited);
+    expect((await checked.result).merged).toBe(1);
+    expect(checked.requests).toHaveLength(1);
+  });
+
+  it("reads an answer without groups as none", async () => {
+    const deduped = await run([general, naming], {}).result;
+    expect(deduped.findings).toHaveLength(2);
+    expect(deduped.merged).toBe(0);
+  });
+
+  it("keeps the lower fingerprint when no general report is merged", async () => {
+    const strong = finding({ reviewer: "naming", severity: "critical", title: "Outcome is lost", body: "plain", fingerprint: "n" });
+    const weak = finding({ reviewer: "invariants", startLine: 139, endLine: 139, title: "Saved outcome overwritten", body: "plain", fingerprint: "i" });
+    const deduped = await run([strong, weak], { groups: [[0, 1]] }).result;
+    expect(deduped.findings.map((f) => [f.reviewer, f.fingerprint])).toEqual([["naming", "i"]]);
   });
 
   it("keeps every finding and warns when the call fails", async () => {

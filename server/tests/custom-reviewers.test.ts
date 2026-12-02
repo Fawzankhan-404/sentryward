@@ -240,10 +240,14 @@ describe("capPerReviewer", () => {
       finding({ title: "Pagination cursor renamed", reviewer: "api-contracts", severity: "minor", startLine: 13, endLine: 13, fingerprint: "c3" }),
     ]);
     expect(lensed.merged).toBe(1);
-    expect([...lensed.shared]).toEqual(["c1"]);
+    // Kept under the general pass's fingerprint (lensDedupe.ts, mergeInto).
+    expect([...lensed.shared]).toEqual(["g"]);
     const capped = capPerReviewer(lensed.findings, cfg, lensed.shared);
     // c3 is the reviewer's alone, so its limit still drops it.
-    expect(capped.findings.map((f) => f.fingerprint)).toEqual(["c2", "c1"]);
+    expect(capped.findings.map((f) => [f.fingerprint, f.reviewer])).toEqual([
+      ["c2", "api-contracts"],
+      ["g", "api-contracts"],
+    ]);
     expect(capped.overLimit).toBe(1);
   });
 });

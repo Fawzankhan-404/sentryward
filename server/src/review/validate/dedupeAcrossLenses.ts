@@ -3,7 +3,7 @@ import { mapLimit } from "../core/mapLimit.ts";
 import type { Finding, LlmUsage } from "../core/models.ts";
 import { judgeDuplicates } from "../llm/dedupe.ts";
 import { errorMessage, failedUsage, spentBy, type Generate } from "../llm/providers.ts";
-import { mergeableCategories, mergeInto, sharedWithGeneral, type Contributors } from "./lensDedupe.ts";
+import { disjoint, mergeableCategories, mergeInto, sharedWithGeneral, type Contributors } from "./lensDedupe.ts";
 import { compareFindings } from "./validator.ts";
 import { verifies } from "./verify.ts";
 
@@ -35,11 +35,6 @@ export interface DedupeResult {
 }
 
 type Passes = Set<string | undefined>;
-
-function disjoint(a: Passes, b: Passes): boolean {
-  for (const pass of a) if (b.has(pass)) return false;
-  return true;
-}
 
 // Words findings put in backticks that name no particular code. Linking on
 // them would chain unrelated findings into one oversized group, which
@@ -112,15 +107,20 @@ export function candidateGroups(findings: Finding[], passesOf: (finding: Finding
 // is not verification, and files its usage under verify. It calls the verify
 // model only when verification runs, and the review model otherwise: runJob
 // checks a verify model before the job only when that pass is on, so one left
-// set while it is off may no longer work. A group with no member among the first 2 * maxFindings is
-// skipped: a merge only removes a finding, so such a group could reach the
-// cap only after more than maxFindings merges above it, and checking it would
-// mostly pay for findings the cap drops anyway.
+// set while it is off may no longer work.
+//
+// A group with no member among the first 2 * maxFindings is skipped: a merge
+// only removes a finding, so such a group could reach the cap only after more
+// than maxFindings merges above it, and checking it would mostly pay for
+// findings the cap drops anyway. That bound holds only without per-reviewer
+// limits: capPerReviewer runs between this step and the review-wide cap and
+// can drop any number of findings ranked above a group, so with a limit set
+// every group is checked.
 export async function dedupeAcrossLenses(input: DedupeInput): Promise<DedupeResult> {
   const { findings, contributors } = input;
   const passesOf = (finding: Finding): Passes => contributors.get(finding.fingerprint) ?? new Set([finding.reviewer]);
   const rank = new Map([...findings].sort(compareFindings).map((finding, i) => [finding, i]));
-  const reachable = 2 * input.maxFindings;
+  const reachable = input.config.reviewers.some((reviewer) => reviewer.maxFindings) ? Infinity : 2 * input.maxFindings;
   const groups = candidateGroups(findings, passesOf).filter((group) => group.some((finding) => rank.get(finding)! < reachable));
   const result: DedupeResult = { findings, merged: 0, shared: sharedWithGeneral(findings, findings.map(passesOf)), usage: [], warnings: [] };
   if (!groups.length) return result;
@@ -132,7 +132,9 @@ export async function dedupeAcrossLenses(input: DedupeInput): Promise<DedupeResu
       const judged = await judgeDuplicates(input.generate, group, input.config, models);
       result.usage.push(...judged.failedUsage, judged.usage);
       result.warnings.push(...judged.warnings);
-      return judged.groups;
+      // A Generate that skips schema parsing (the preview's sample model, a
+      // test fake) may answer without groups: that means none.
+      return Array.isArray(judged.groups) ? judged.groups : [];
     } catch (err) {
       result.usage.push(...failedUsage(spentBy(err), "verify"));
       failures.push(errorMessage(err));

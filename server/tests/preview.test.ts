@@ -30,6 +30,11 @@ describe("previewPublication", () => {
     expect(preview.inline[0]!.diff.at(-1)).toMatchObject({ type: "add", newLine: 9 });
   });
 
+  it("previews a deep review, whose duplicate check the sample model answers", async () => {
+    const preview = await previewPublication(config({ review: { deep: { enabled: true, specialists: ["naming", "tests"] } } }), "github");
+    expect(preview.summaryComment).toMatch(/^## Summary\n/);
+  });
+
   it("opens the review comment with the summary and leaves the description alone", async () => {
     const preview = await previewPublication(config(), "github");
     expect(preview.walkthroughComment).toBeNull();
