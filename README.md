@@ -1682,9 +1682,15 @@ one kind of defect only:
   like rule findings, since the specialist was asked for by name (the `tests`
   specialist files under `testing`).
 - When a specialist reports a problem the general pass also found in other
-  words (same file, category and overlapping lines, with titles sharing at
-  least half their words), the two are merged and counted as a duplicate.
-  Reports from the same pass are never merged this way.
+  words (same file and overlapping lines, with titles sharing at least half
+  their words, whatever category each is filed under), the two are merged and
+  counted as a duplicate. Reports worded too differently for that, from
+  different passes, in one file, and within 10 lines of each other or naming
+  the same identifier in backticks, are shown to the verify model, one call
+  per group, and merged when it says they describe one root cause. This check
+  runs even when `review.verify` is off, and its usage is filed under verify.
+  A failed call keeps them all, with a warning. Reports from the same pass are
+  never merged either way, and the general pass keeps its report on a tie.
 - A failed specialist pass is a warning, not a partial review: the general
   pass alone decides what was reviewed. The review page tags each finding with
   the specialist that found it and shows how many ran.

@@ -82,6 +82,13 @@ export const verificationOutputSchema = z.object({
 });
 export type VerificationOutput = z.infer<typeof verificationOutputSchema>;
 
+// Groups of indices into the findings shown, each one root cause reported more
+// than once. Findings left out of every group stand alone.
+export const duplicatesOutputSchema = z.object({
+  groups: z.array(z.array(z.number().int())).describe("Each group lists the indices of findings that report the same root cause"),
+});
+export type DuplicatesOutput = z.infer<typeof duplicatesOutputSchema>;
+
 export const threadAnswerOutputSchema = z.object({
   answer: z.string().describe("The reply to post in the thread, in GitHub-flavoured markdown"),
 });
@@ -328,6 +335,17 @@ export function repairWalkthroughOutput(raw: unknown): unknown {
 export function repairThreadAnswerOutput(raw: unknown): unknown {
   const output = camelKeys(record(raw));
   return { answer: String(output.answer ?? output.reply ?? "") };
+}
+
+// Anything unreadable becomes "no groups": a missed merge only leaves a
+// repeat, a wrong one would lose a finding.
+export function repairDuplicatesOutput(raw: unknown): unknown {
+  const groups = record(raw).groups;
+  return {
+    groups: Array.isArray(groups)
+      ? groups.filter(Array.isArray).map((group: unknown[]) => group.map(Number).filter(Number.isInteger))
+      : [],
+  };
 }
 
 export function repairVerificationOutput(raw: unknown): unknown {

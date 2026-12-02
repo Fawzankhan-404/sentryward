@@ -1,5 +1,5 @@
 import type { Finding } from "../core/models.ts";
-import { compareFindings, stronger } from "./validator.ts";
+import { compareFindings, mergeDuplicate } from "./validator.ts";
 
 // How much two titles must share (Jaccard over their words) before reports on
 // overlapping lines count as one problem. Overlapping lines alone are not
@@ -28,14 +28,46 @@ export function titleOverlap(a: string, b: string): number {
   return shared / (left.size + right.size - shared);
 }
 
+// The category is not compared: specialists file one flaw under different
+// categories (a `bug` from one pass is a `logic` finding from another), and
+// the overlapping lines and shared title words are what tell two bugs apart.
 function sameProblem(a: Finding, b: Finding): boolean {
   return (
     a.file === b.file &&
-    a.category === b.category &&
     a.startLine <= b.endLine &&
     b.startLine <= a.endLine &&
     titleOverlap(a.title, b.title) >= TITLE_OVERLAP
   );
+}
+
+// Which passes reported each kept problem (undefined is the general pass),
+// keyed by the kept report's fingerprint.
+export type Contributors = Map<string, Set<string | undefined>>;
+
+export interface LensMerge {
+  findings: Finding[];
+  merged: number;
+  shared: Set<string>;
+  contributors: Contributors;
+}
+
+// Folds `finding` into the kept report at `index`. The kept report can be
+// swapped for a stronger one, so its own reviewer does not say who already
+// contributed: checking it alone would let a pass merge a second report once
+// another pass's report replaced its first. Merged as fingerprint duplicates
+// are (mergeDuplicate): this runs before the claim checks, so the kept report
+// keeps its claim only if its twin made one too, or a refuted claim would
+// drop a problem the twin reported without one. Shared with the model step
+// (dedupeAcrossLenses.ts), so both merge the same way.
+export function mergeInto(kept: Finding[], passes: Set<string | undefined>[], index: number, finding: Finding, from: Set<string | undefined>): void {
+  kept[index] = mergeDuplicate(kept[index]!, finding);
+  for (const pass of from) passes[index]!.add(pass);
+}
+
+// Kept reports tagged with a lens that the general pass also made: the general
+// pass would have reported them alone, so no lens's own limit may drop them.
+export function sharedWithGeneral(kept: Finding[], passes: Set<string | undefined>[]): Set<string> {
+  return new Set(kept.flatMap((finding, i) => (finding.reviewer !== undefined && passes[i]!.has(undefined) ? [finding.fingerprint] : [])));
 }
 
 // A deep review asks several passes about the same lines, so one problem can
@@ -43,31 +75,26 @@ function sameProblem(a: Finding, b: Finding): boolean {
 // that. Only reports from different passes are merged, so this never changes
 // what a review without deep mode reports. The general pass is considered
 // first and keeps its report on a tie. Returned in compareFindings order, as
-// the cap that follows expects. `shared` holds the fingerprints of kept
-// reports tagged with a lens that the general pass also made: the general pass
-// would have reported them alone, so no lens's own limit may drop them.
-export function mergeAcrossLenses(findings: Finding[]): { findings: Finding[]; merged: number; shared: Set<string> } {
+// the cap that follows expects. `shared` is sharedWithGeneral's set, and
+// `contributors` says which passes each kept report stands for, for the model
+// step that merges the rewordings too different for titles to match.
+export function mergeAcrossLenses(findings: Finding[]): LensMerge {
   const ordered = [...findings].sort((a, b) => Number(a.reviewer !== undefined) - Number(b.reviewer !== undefined));
   const kept: Finding[] = [];
-  // Every pass that reported each kept problem (undefined is the general
-  // pass). The kept report can be swapped for a stronger one, so its own
-  // reviewer does not say who already contributed: checking it alone would let
-  // a pass merge a second report once another pass's report replaced its first.
-  const contributors: Set<string | undefined>[] = [];
+  const passes: Set<string | undefined>[] = [];
   let merged = 0;
   for (const finding of ordered) {
-    const index = kept.findIndex((other, i) => !contributors[i]!.has(finding.reviewer) && sameProblem(other, finding));
+    const index = kept.findIndex((other, i) => !passes[i]!.has(finding.reviewer) && sameProblem(other, finding));
     if (index === -1) {
       kept.push(finding);
-      contributors.push(new Set([finding.reviewer]));
+      passes.push(new Set([finding.reviewer]));
       continue;
     }
-    kept[index] = stronger(kept[index]!, finding);
-    contributors[index]!.add(finding.reviewer);
+    mergeInto(kept, passes, index, finding, new Set([finding.reviewer]));
     merged += 1;
   }
-  const shared = new Set(
-    kept.flatMap((finding, i) => (finding.reviewer !== undefined && contributors[i]!.has(undefined) ? [finding.fingerprint] : [])),
-  );
-  return { findings: kept.sort(compareFindings), merged, shared };
+  // Both before sorting, which reorders `kept` but not `passes`.
+  const contributors: Contributors = new Map(kept.map((finding, i) => [finding.fingerprint, passes[i]!]));
+  const shared = sharedWithGeneral(kept, passes);
+  return { findings: kept.sort(compareFindings), merged, shared, contributors };
 }

@@ -916,6 +916,16 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
 
 ### Fixed
 
+- A deep review no longer reports one problem once per specialist when the
+  passes word it differently. Reports with matching titles now merge even when
+  filed under different categories, and reports from different passes that sit
+  near each other in a file (or name the same identifier) go to the verify
+  model, one call per group, which merges those describing one root cause.
+  Reports from one pass are still never merged, the stronger report is kept,
+  and a failed check keeps them all with a warning. The call's usage is filed
+  under `verify`, and it runs even when `review.verify` is off. A merged report
+  keeps its claim only if both reports made one, so a refuted claim no longer
+  drops a problem its twin reported without one.
 - An invalid **Max inline comments** value marks the Display tab with an error,
   as other fields do, instead of disabling save with no tab showing why.
 - Saving the global config or a repository's settings from a page loaded

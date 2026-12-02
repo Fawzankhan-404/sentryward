@@ -334,6 +334,8 @@ describe("runReview with deep review", () => {
         if (specialist === "naming") return { findings: [] };
         return { findings: [modelFinding()] };
       },
+      // Both reports sit on line 11, so the duplicate check compares them.
+      finding_duplicates: { groups: [] },
     });
 
     const result = await runReview(
@@ -346,7 +348,9 @@ describe("runReview with deep review", () => {
       },
     );
 
-    expect(requests.map(specialistOf)).toEqual([undefined, "naming", "tests"]);
+    const passes = requests.filter((request) => request.schemaName === "code_review");
+    expect(passes.map(specialistOf)).toEqual([undefined, "naming", "tests"]);
+    expect(requests.filter((request) => request.schemaName === "finding_duplicates")).toHaveLength(1);
     // The first report comes before any pass finishes, then one per pass.
     expect(progress).toEqual([3, 3, 3, 3]);
     expect(result.status).toBe("completed");
@@ -356,7 +360,7 @@ describe("runReview with deep review", () => {
       ["The new branch has no test", "tests", "testing", "llm"],
     ]);
     expect(result.findings[1]!.ruleId).toBeUndefined();
-    expect(result.usage.map((call) => call.lens)).toEqual([undefined, "naming", "tests"]);
+    expect(result.usage.filter((call) => call.purpose === "review").map((call) => call.lens)).toEqual([undefined, "naming", "tests"]);
   });
 
   it("keeps the review complete when a specialist pass fails", async () => {
@@ -509,6 +513,49 @@ describe("runReview with deep review", () => {
     ]);
     expect(result.validation.dropped.duplicate).toBe(1);
   });
+
+  it("asks the model about rewordings titles cannot match, and merges what it groups", async () => {
+    const { generate, requests } = fakeModel({
+      code_review: (request: GenerateRequest<unknown>) =>
+        specialistOf(request)
+          ? { findings: [modelFinding({ title: "Integer addition loses precision past 2^53", category: "logic" })] }
+          : { findings: [modelFinding()] },
+      finding_duplicates: { groups: [[0, 1]] },
+      verification: { verdict: "confirmed", reason: "It overflows." },
+    });
+
+    const result = await runReview(
+      { changeSet: makeChangeSet(), config: deep(["boundaries"], { review: { verify: "all" } }) },
+      { generate },
+    );
+
+    expect(result.findings.map((f) => f.title)).toEqual(["b overflows for large a"]);
+    expect(result.validation.dropped.duplicate).toBe(1);
+    expect(requests.filter((request) => request.schemaName === "finding_duplicates")).toHaveLength(1);
+    // The duplicate check comes before the verifier, so it verifies one report.
+    expect(requests.filter((request) => request.schemaName === "verification")).toHaveLength(1);
+  });
+
+  it("still merges what the model groups when verification is off", async () => {
+    const { generate, requests } = fakeModel({
+      code_review: (request: GenerateRequest<unknown>) =>
+        specialistOf(request)
+          ? { findings: [modelFinding({ title: "Integer addition loses precision past 2^53", category: "logic" })] }
+          : { findings: [modelFinding()] },
+      finding_duplicates: { groups: [[0, 1]] },
+    });
+
+    const result = await runReview(
+      { changeSet: makeChangeSet(), config: deep(["boundaries"], { review: { verify: "off", checkClaims: false } }) },
+      { generate },
+    );
+
+    expect(result.findings).toHaveLength(1);
+    expect(result.validation.dropped.duplicate).toBe(1);
+    expect(requests.filter((request) => request.schemaName === "finding_duplicates")).toHaveLength(1);
+    expect(requests.filter((request) => request.schemaName === "verification")).toHaveLength(0);
+    expect(result.usage.filter((call) => call.purpose === "verify")).toHaveLength(1);
+  });
 });
 
 describe("mergeAcrossLenses", () => {
@@ -530,6 +577,16 @@ describe("mergeAcrossLenses", () => {
     expect(apart.merged).toBe(0);
   });
 
+  it("merges matching titles filed under different categories, but not different titles on the same lines", () => {
+    const filed = mergeAcrossLenses([finding({ fingerprint: "g" }), finding({ reviewer: "tests", category: "logic", title: "b overflows for very large a", fingerprint: "s" })]);
+    expect(filed.merged).toBe(1);
+    expect([...filed.contributors.get(filed.findings[0]!.fingerprint)!]).toEqual([undefined, "tests"]);
+
+    const different = mergeAcrossLenses([finding({ fingerprint: "g" }), finding({ reviewer: "tests", title: "c is computed from a stale value", fingerprint: "s" })]);
+    expect(different.merged).toBe(0);
+    expect([...different.contributors.get("s")!]).toEqual(["tests"]);
+  });
+
   it("keeps the general report on a tie and the stronger one otherwise", () => {
     const tie = mergeAcrossLenses([finding({ reviewer: "tests", fingerprint: "s" }), finding({ fingerprint: "g" })]);
     expect(tie.findings.map((f) => f.fingerprint)).toEqual(["g"]);
@@ -547,5 +604,32 @@ describe("mergeAcrossLenses", () => {
     ]);
     expect(result.merged).toBe(2);
     expect(result.findings.map((f) => f.fingerprint)).toEqual(["b1", "a2"]);
+  });
+
+  it("keeps a claim only when both merged reports made one", () => {
+    const claim = { kind: "unused_symbol" as const, subject: "b" };
+    // Merged before the claim checks: a refuted claim must not drop the
+    // problem the specialist reported without one.
+    const one = mergeAcrossLenses([
+      finding({ claim, fingerprint: "g" }),
+      finding({ reviewer: "tests", category: "logic", title: "b overflows for very large a", fingerprint: "s" }),
+    ]);
+    expect(one.merged).toBe(1);
+    expect(one.findings[0]!.fingerprint).toBe("g");
+    expect(one.findings[0]!.claim).toBeUndefined();
+
+    const both = mergeAcrossLenses([
+      finding({ claim, fingerprint: "g" }),
+      finding({ reviewer: "tests", claim, title: "b overflows for very large a", fingerprint: "s" }),
+    ]);
+    expect(both.findings[0]!.claim).toEqual(claim);
+  });
+
+  it("takes the twin's suggestion on the same lines when the kept report has none", () => {
+    const result = mergeAcrossLenses([
+      finding({ fingerprint: "g" }),
+      finding({ reviewer: "tests", severity: "minor", title: "b overflows for very large a", suggestion: "const b = BigInt(a);", fingerprint: "s" }),
+    ]);
+    expect(result.findings.map((f) => [f.fingerprint, f.suggestion])).toEqual([["g", "const b = BigInt(a);"]]);
   });
 });
