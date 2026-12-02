@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { memoryLedger } from "../src/review/llm/capabilities.ts";
 import { callUsage, createGenerate, missingKeys } from "../src/review/llm/providers.ts";
 import { fetchStub } from "./helpers/fetchStub.ts";
 
@@ -29,28 +30,124 @@ const chatCompletionChunk = (extra: Record<string, unknown>) =>
     ...extra,
   });
 
-const sse = (content: string) =>
+const sse = (content: string, finishReason = "stop", completionTokens = 3) =>
   [
     `data: ${chatCompletionChunk({
       choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }],
     })}`,
-    `data: ${chatCompletionChunk({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}`,
+    `data: ${chatCompletionChunk({ choices: [{ index: 0, delta: {}, finish_reason: finishReason }] })}`,
     `data: ${chatCompletionChunk({
       choices: [],
-      usage: { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 },
+      usage: { prompt_tokens: 12, completion_tokens: completionTokens, total_tokens: 12 + completionTokens },
     })}`,
     "data: [DONE]",
     "",
   ].join("\n\n");
 
-const streamRoute = (url: RegExp, content: string) => ({
+const streamRoute = (url: RegExp, content: string, finishReason = "stop", completionTokens = 3) => ({
   method: "POST",
   url,
-  body: sse(content),
+  body: sse(content, finishReason, completionTokens),
   headers: { "content-type": "text/event-stream" },
 });
 
 describe("createGenerate with an endpoint", () => {
+  it("retries an empty length-limited verification reply once at the configured ceiling", async () => {
+    const { fetch, calls } = fetchStub([
+      { ...streamRoute(/^http:\/\/router\.test\/v1\/chat\/completions$/, "", "length", 1000), times: 1 },
+      streamRoute(/^http:\/\/router\.test\/v1\/chat\/completions$/, '{"ok":true}', "stop", 4),
+    ]);
+    vi.stubGlobal("fetch", fetch);
+
+    const generate = createGenerate({}, { baseUrl: "http://router.test/v1" });
+    const response = await generate({
+      ...request("openai/cx/gpt-5.6-sol(medium)"),
+      maxOutputTokens: 1000,
+      maxOutputTokensOnLength: 8000,
+    });
+
+    expect(response.object).toEqual({ ok: true });
+    expect(calls).toHaveLength(2);
+    expect(JSON.parse(calls[0]!.body!).max_tokens).toBe(1000);
+    expect(JSON.parse(calls[1]!.body!).max_tokens).toBe(8000);
+    expect(response.failedAttempts).toHaveLength(1);
+    expect(response.failedAttempts?.[0]?.outputTokens).toBe(1000);
+  });
+
+  it("does not retry an empty reply that stopped normally", async () => {
+    const { fetch, calls } = fetchStub([
+      streamRoute(/^http:\/\/router\.test\/v1\/chat\/completions$/, "", "stop", 0),
+    ]);
+    vi.stubGlobal("fetch", fetch);
+
+    const generate = createGenerate({}, { baseUrl: "http://router.test/v1" });
+    await expect(
+      generate({ ...request("openai/cx/gpt-5.6-sol(medium)"), maxOutputTokensOnLength: 8000 }),
+    ).rejects.toThrow("No object generated");
+    expect(calls).toHaveLength(1);
+  });
+
+  it("does not retry a length-limited reply when the ceiling is no higher than the cap", async () => {
+    const { fetch, calls } = fetchStub([
+      streamRoute(/^http:\/\/router\.test\/v1\/chat\/completions$/, "", "length", 1000),
+    ]);
+    vi.stubGlobal("fetch", fetch);
+
+    const generate = createGenerate({}, { baseUrl: "http://router.test/v1" });
+    await expect(
+      generate({ ...request("openai/cx/gpt-5.6-sol(medium)"), maxOutputTokens: 1000, maxOutputTokensOnLength: 1000 }),
+    ).rejects.toThrow("No object generated");
+    expect(calls).toHaveLength(1);
+  });
+
+  it("retries a length-limited reply after the endpoint refused thinking options", async () => {
+    const url = /^http:\/\/router\.test\/v1\/chat\/completions$/;
+    const { fetch, calls } = fetchStub([
+      { method: "POST", url, status: 400, body: { error: { message: "Unrecognized request argument: reasoning_effort" } }, times: 1 },
+      { ...streamRoute(url, "", "length", 1000), times: 1 },
+      streamRoute(url, '{"ok":true}', "stop", 4),
+    ]);
+    vi.stubGlobal("fetch", fetch);
+
+    const generate = createGenerate({}, { baseUrl: "http://router.test/v1" });
+    const response = await generate({
+      ...request("openai/gpt-x"),
+      thinking: "high",
+      maxOutputTokens: 1000,
+      maxOutputTokensOnLength: 8000,
+    });
+
+    expect(response.object).toEqual({ ok: true });
+    expect(calls).toHaveLength(3);
+    expect(JSON.parse(calls[0]!.body!).reasoning_effort).toBeDefined();
+    expect(JSON.parse(calls[1]!.body!).reasoning_effort).toBeUndefined();
+    expect(JSON.parse(calls[1]!.body!).max_tokens).toBe(1000);
+    expect(JSON.parse(calls[2]!.body!).max_tokens).toBe(8000);
+    // The refused call and the empty one were both attempted before the answer.
+    expect(response.failedAttempts).toHaveLength(2);
+    expect(response.failedAttempts?.[1]?.outputTokens).toBe(1000);
+  });
+
+  it("does not treat a refused ceiling retry as a refusal of thinking options", async () => {
+    const url = /^http:\/\/router\.test\/v1\/chat\/completions$/;
+    const { fetch, calls } = fetchStub([
+      { ...streamRoute(url, "", "length", 1000), times: 1 },
+      { method: "POST", url, status: 400, body: { error: { message: "max_tokens exceeds the limit including the reasoning budget" } } },
+    ]);
+    vi.stubGlobal("fetch", fetch);
+    const { ledger, observations } = memoryLedger();
+
+    const generate = createGenerate({}, { baseUrl: "http://router.test/v1" }, {}, { ledger });
+    await expect(
+      generate({ ...request("openai/gpt-x"), thinking: "high", maxOutputTokens: 1000, maxOutputTokensOnLength: 8000 }),
+    ).rejects.toThrow();
+
+    // The first call took the options, so the 400 on the larger one says
+    // nothing about thinking and must not be remembered as if it did.
+    expect(calls).toHaveLength(2);
+    expect(observations.filter((o) => o.capabilities.thinking === "none")).toEqual([]);
+  });
+
   it("sends OpenAI models to its chat completions with the chosen key and the router id", async () => {
     const { fetch, calls } = fetchStub([
       streamRoute(/^http:\/\/router\.test\/v1\/chat\/completions$/, '{"ok":true}'),

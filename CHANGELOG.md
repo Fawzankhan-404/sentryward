@@ -1006,6 +1006,9 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   (including the error the API returns), and the "last N days" periods on the
   home page, the reviews and findings stats, the false positive breakdown and
   the confidence calibration.
+- Verification retries once with the configured token ceiling when a provider
+  spends the short answer budget without returning a verdict, including after
+  the provider refuses thinking options ([#321](https://github.com/rdlugs/sentryward/issues/321)).
 
 ### Security
 
