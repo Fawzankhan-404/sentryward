@@ -124,17 +124,21 @@ function gapSettledBy(result: ReviewResult): (row: KnownFinding) => boolean {
 // that skipped the file for budget says nothing about it. Ignoring is the
 // user's call, so no run undoes it. The publisher resolves forge threads from
 // the same answer before the rows are written, so the two cannot disagree.
+// A finding this run folded into another (mergedFingerprints) is not resolved
+// either: whether the passes' reports get merged changes from run to run, and
+// the problem is still reported, only under the other finding.
 export function findingTransitions(existing: KnownFinding[], result: ReviewResult): FindingTransitions {
   if (result.status === "failed") return { resolved: [], reopened: [] };
   const reviewed = new Set(result.coverage.reviewedFiles);
   const changed = new Set(result.files.map((file) => file.path));
   const deleted = new Set(result.files.filter((file) => file.changeType === "deleted").map((file) => file.path));
   const reported = new Set(result.findings.map((finding) => finding.fingerprint));
+  const folded = new Set(result.findings.flatMap((finding) => finding.mergedFingerprints ?? []));
   const moved = movedFindings(existing, result);
   const gapSettled = gapSettledBy(result);
   return {
     resolved: existing
-      .filter((row) => row.state === "open" && !reported.has(row.fingerprint))
+      .filter((row) => row.state === "open" && !reported.has(row.fingerprint) && !folded.has(row.fingerprint))
       .filter((row) =>
         row.kind === "requirement_gap"
           ? gapSettled(row)

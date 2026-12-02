@@ -917,8 +917,8 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
 ### Fixed
 
 - A deep review no longer reports one problem once per specialist when the
-  passes word it differently. Reports with matching titles now merge even when
-  filed under different categories, and reports from different passes that sit
+  passes word it differently. Reports with matching titles in one category
+  now merge, and reports from different passes that sit
   near each other in a file (or name the same identifier) go to a model, one
   call per group, which merges those describing one root cause: the verify
   model when verification is on, the review model when it is off.
@@ -945,7 +945,15 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   that verification demotes onto one fingerprint keep the reports merged into
   either, so dismissing the result still covers them all. Dismissing a merged
   finding no longer resolves a report merged into it that a later run kept as
-  an open finding of its own.
+  an open finding of its own. Reports in different defect categories are
+  merged only by the model check, never by matching titles alone, as two
+  different defects on the same lines can share most of their words. A
+  finding a later run merges into another stays open instead of being
+  resolved as fixed. A merged finding counts against the limit of any custom
+  reviewer behind it that has room, so a merge between two reviewers is no
+  longer dropped while one of them could have published it. A merged
+  finding's fingerprint follows the kind it shows, and dismissing it also
+  covers a merged-in report that later comes back demoted.
 - An invalid **Max inline comments** value marks the Display tab with an error,
   as other fields do, instead of disabling save with no tab showing why.
 - Saving the global config or a repository's settings from a page loaded

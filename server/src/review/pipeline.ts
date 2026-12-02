@@ -496,7 +496,7 @@ export async function runReview(input: RunReviewInput, deps: ReviewDeps): Promis
   if (deduped.merged > 0) validation.dropped.duplicate = (validation.dropped.duplicate ?? 0) + deduped.merged;
   usage.push(...deduped.usage);
   warnings.push(...deduped.warnings);
-  const perReviewer = capPerReviewer(deduped.findings, config, deduped.shared);
+  const perReviewer = capPerReviewer(deduped.findings, config, deduped.contributors);
   const limited = capFindings(perReviewer.findings, config.review.maxFindings);
   const cappedCount = perReviewer.overLimit + limited.overLimit;
   if (cappedCount > 0) validation.dropped.over_limit = cappedCount;

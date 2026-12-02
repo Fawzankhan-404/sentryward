@@ -3,7 +3,7 @@ import { mapLimit } from "../core/mapLimit.ts";
 import type { Finding, LlmUsage } from "../core/models.ts";
 import { judgeDuplicates } from "../llm/dedupe.ts";
 import { errorMessage, failedUsage, spentBy, type Generate } from "../llm/providers.ts";
-import { disjoint, mergeableCategories, mergeInto, sharedWithGeneral, type Contributors } from "./lensDedupe.ts";
+import { disjoint, mergeableCategories, mergeInto, type Contributors } from "./lensDedupe.ts";
 import { compareFindings } from "./validator.ts";
 import { verifies } from "./verify.ts";
 
@@ -29,7 +29,8 @@ export interface DedupeInput {
 export interface DedupeResult {
   findings: Finding[];
   merged: number;
-  shared: Set<string>;
+  // Which passes each kept finding stands for, for capPerReviewer.
+  contributors: Contributors;
   usage: LlmUsage[];
   warnings: string[];
 }
@@ -122,7 +123,7 @@ export async function dedupeAcrossLenses(input: DedupeInput): Promise<DedupeResu
   const rank = new Map([...findings].sort(compareFindings).map((finding, i) => [finding, i]));
   const reachable = input.config.reviewers.some((reviewer) => reviewer.maxFindings) ? Infinity : 2 * input.maxFindings;
   const groups = candidateGroups(findings, passesOf).filter((group) => group.some((finding) => rank.get(finding)! < reachable));
-  const result: DedupeResult = { findings, merged: 0, shared: sharedWithGeneral(findings, findings.map(passesOf)), usage: [], warnings: [] };
+  const result: DedupeResult = { findings, merged: 0, contributors, usage: [], warnings: [] };
   if (!groups.length) return result;
 
   const models = verifies(input.config) ? "verify" : "review";
@@ -187,9 +188,6 @@ export async function dedupeAcrossLenses(input: DedupeInput): Promise<DedupeResu
   }
   const survivors = kept.flatMap((finding, i) => (removed.has(findings[i]!) ? [] : [{ finding, passes: passes[i]! }]));
   result.findings = survivors.map((entry) => entry.finding).sort(compareFindings);
-  result.shared = sharedWithGeneral(
-    survivors.map((entry) => entry.finding),
-    survivors.map((entry) => entry.passes),
-  );
+  result.contributors = new Map(survivors.map((entry) => [entry.finding.fingerprint, entry.passes]));
   return result;
 }

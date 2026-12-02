@@ -1,4 +1,5 @@
 import type { Config } from "../config/schema.ts";
+import { fingerprint } from "../core/fingerprint.ts";
 import type { Finding } from "../core/models.ts";
 import type { Category } from "../core/severity.ts";
 import { compareFindings, mergeDuplicate } from "./validator.ts";
@@ -36,20 +37,24 @@ export function titleOverlap(a: string, b: string): number {
 // would lose one.
 const GAP_CATEGORIES: ReadonlySet<Category> = new Set(["testing", "docs", "style", "maintainability"]);
 
-// Whether two reports could be one problem by their categories. Defect
-// categories merge freely: specialists file one flaw under different ones (a
-// `bug` from one pass is a `logic` finding from another). A gap category
-// merges only with itself. Shared with the model step (dedupeAcrossLenses.ts).
+// Whether two reports could be one problem by their categories, for the model
+// step (dedupeAcrossLenses.ts): specialists file one flaw under different
+// defect categories (a `bug` from one pass is a `logic` finding from
+// another), so those may be shown to the model together. A gap category
+// merges only with itself.
 export function mergeableCategories(a: Category, b: Category): boolean {
   return a === b || (!GAP_CATEGORIES.has(a) && !GAP_CATEGORIES.has(b));
 }
 
-// The overlapping lines and shared title words are what tell two defects
-// apart; the category only keeps a gap apart from the defect it is about.
+// A merge by title alone needs one category: two different defects on the
+// same lines can share most of their title words ("Missing authorization
+// check in `f`" and "Missing null check in `f`"), and with nothing but the
+// words to go on, merging them would silently lose one. Reports in different
+// defect categories are left to the model step, which reads them.
 function sameProblem(a: Finding, b: Finding): boolean {
   return (
     a.file === b.file &&
-    mergeableCategories(a.category, b.category) &&
+    a.category === b.category &&
     a.startLine <= b.endLine &&
     b.startLine <= a.endLine &&
     titleOverlap(a.title, b.title) >= TITLE_OVERLAP
@@ -68,7 +73,6 @@ export function disjoint(a: ReadonlySet<string | undefined>, b: ReadonlySet<stri
 export interface LensMerge {
   findings: Finding[];
   merged: number;
-  shared: Set<string>;
   contributors: Contributors;
 }
 
@@ -89,8 +93,19 @@ export interface LensMerge {
 // finding's thread open instead of resolving it and posting the bug again.
 // Every other fingerprint folded in is kept in mergedFingerprints: the anchor
 // alone cannot carry a dismissal, as the next run drops the dismissed report
-// before any merge and its twin would come back on its own. `anchor` keeps
-// what the anchor fingerprint was computed from, for demoteFinding.
+// before any merge and its twin would come back on its own. A folded report's
+// verification_needed fingerprint is kept too: a twin that comes back alone
+// may be demoted on the way (validateFindings or verify), and a dismissal must
+// still cover it. `anchor` keeps the title and category the fingerprint was
+// computed from, for demoteFinding.
+//
+// The fingerprint follows the kind the merged report shows, not the anchor
+// report's: kind is part of a fingerprint, and the stronger report's kind is
+// the one published. Kept under the anchor report's own (verification_needed,
+// say) while showing a potential_issue, the finding would move to another
+// fingerprint, resolve and post again, the next time the general pass makes
+// its report without being demoted. The anchor report's own fingerprint is
+// then folded in like the rest.
 export function mergeInto(
   kept: Finding[],
   passes: Set<string | undefined>[],
@@ -100,16 +115,27 @@ export function mergeInto(
   config: Config,
 ): void {
   const current = kept[index]!;
-  const anchor = anchorFingerprint(current.fingerprint, passes[index]!, finding.fingerprint, from);
-  const source = fingerprintSource(anchor === current.fingerprint ? current : finding);
-  const merged: Finding = { ...mergeDuplicate(current, finding, config), fingerprint: anchor };
+  const anchored = anchorFingerprint(current.fingerprint, passes[index]!, finding.fingerprint, from);
+  const anchorReport = anchored === current.fingerprint ? current : finding;
+  const source = fingerprintSource(anchorReport);
+  const shown = mergeDuplicate(current, finding, config);
+  const print =
+    shown.kind === anchorReport.kind
+      ? anchored
+      : fingerprint({ file: shown.file, category: source.category, kind: shown.kind, title: source.title });
+  const merged: Finding = { ...shown, fingerprint: print };
   const folded = new Set([
     ...(current.mergedFingerprints ?? []),
     ...(finding.mergedFingerprints ?? []),
     current.fingerprint,
     finding.fingerprint,
   ]);
-  folded.delete(anchor);
+  for (const report of [current, finding]) {
+    if (report === anchorReport || report.kind === "verification_needed") continue;
+    const { title, category } = fingerprintSource(report);
+    folded.add(fingerprint({ file: report.file, category, kind: "verification_needed", title }));
+  }
+  folded.delete(print);
   const { anchor: _anchor, mergedFingerprints: _merged, ...rest } = merged;
   kept[index] = {
     ...rest,
@@ -130,20 +156,14 @@ function anchorFingerprint(a: string, aPasses: ReadonlySet<string | undefined>, 
   return a < b ? a : b;
 }
 
-// Kept reports tagged with a lens that the general pass also made: the general
-// pass would have reported them alone, so no lens's own limit may drop them.
-export function sharedWithGeneral(kept: Finding[], passes: Set<string | undefined>[]): Set<string> {
-  return new Set(kept.flatMap((finding, i) => (finding.reviewer !== undefined && passes[i]!.has(undefined) ? [finding.fingerprint] : [])));
-}
-
 // A deep review asks several passes about the same lines, so one problem can
 // come back in different words: the fingerprint (exact title) does not catch
 // that. Only reports from different passes are merged, so this never changes
 // what a review without deep mode reports. The general pass is considered
 // first and keeps its report on a tie. Returned in compareFindings order, as
-// the cap that follows expects. `shared` is sharedWithGeneral's set, and
-// `contributors` says which passes each kept report stands for, for the model
-// step that merges the rewordings too different for titles to match.
+// the cap that follows expects. `contributors` says which passes each kept
+// report stands for, for the model step that merges the rewordings too
+// different for titles to match, and for the per-reviewer limits after it.
 // `reported` (validateFindings' `passes`) names every pass behind each
 // finding already merged by fingerprint; without it, a finding stands for its
 // own reviewer alone.
@@ -170,6 +190,5 @@ export function mergeAcrossLenses(
   }
   // Both before sorting, which reorders `kept` but not `passes`.
   const contributors: Contributors = new Map(kept.map((finding, i) => [finding.fingerprint, passes[i]!]));
-  const shared = sharedWithGeneral(kept, passes);
-  return { findings: kept.sort(compareFindings), merged, shared, contributors };
+  return { findings: kept.sort(compareFindings), merged, contributors };
 }

@@ -213,6 +213,15 @@ describe("findingTransitions", () => {
     });
   });
 
+  it("leaves a finding this run folded into another open, and a resolved one resolved", () => {
+    const [kept] = base.findings;
+    const file = kept!.file;
+    const merged = { ...base, findings: [{ ...kept!, mergedFingerprints: ["ffffffffffffffff", "eeeeeeeeeeeeeeee"] }, ...base.findings.slice(1)] };
+    const existing = [row("ffffffffffffffff", "open", file), row("eeeeeeeeeeeeeeee", "resolved", file)];
+    expect(findingTransitions(existing, merged)).toEqual({ resolved: [], reopened: [] });
+    expect(findingLifecycle(existing, merged)!.gone).toEqual([]);
+  });
+
   it("says nothing about a file the run skipped, or for a failed run", () => {
     const file = base.findings[0]!.file;
     const existing = [row("ffffffffffffffff", "open", file)];

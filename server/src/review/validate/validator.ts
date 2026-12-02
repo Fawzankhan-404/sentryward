@@ -320,23 +320,26 @@ export function validateFindings(
 // At most a custom reviewer's maxFindings of its findings, the most severe
 // first; findings arrive sorted by compareFindings, so the first ones are kept.
 // Applied before the review-wide cap, so one chatty reviewer cannot use up
-// the slots the general pass needs. A finding in `shared` (mergeAcrossLenses:
-// the general pass reported it too) neither counts nor is dropped, as the
-// general pass would have published it without the reviewer.
+// the slots the general pass needs. A merged finding stands for every pass
+// behind it (`contributors`, keyed by fingerprint): any one of them would have
+// published it alone, so it is kept if one has room and counts against the
+// first that does. One the general pass or a reviewer without a limit is
+// behind neither counts nor is dropped.
 export function capPerReviewer(
   findings: Finding[],
   config: Config,
-  shared: ReadonlySet<string> = new Set(),
+  contributors: ReadonlyMap<string, ReadonlySet<string | undefined>> = new Map(),
 ): { findings: Finding[]; overLimit: number } {
   const limits = new Map(config.reviewers.flatMap((reviewer) => (reviewer.maxFindings ? [[reviewer.id, reviewer.maxFindings] as const] : [])));
   if (!limits.size) return { findings, overLimit: 0 };
   const counts = new Map<string, number>();
   const kept = findings.filter((finding) => {
-    const limit = finding.reviewer !== undefined && !shared.has(finding.fingerprint) ? limits.get(finding.reviewer) : undefined;
-    if (limit === undefined) return true;
-    const count = (counts.get(finding.reviewer!) ?? 0) + 1;
-    counts.set(finding.reviewer!, count);
-    return count <= limit;
+    const passes = [...(contributors.get(finding.fingerprint) ?? [finding.reviewer])];
+    if (passes.some((pass) => pass === undefined || !limits.has(pass))) return true;
+    const room = passes.find((pass) => (counts.get(pass!) ?? 0) < limits.get(pass!)!);
+    if (room === undefined) return false;
+    counts.set(room, (counts.get(room) ?? 0) + 1);
+    return true;
   });
   return { findings: kept, overLimit: findings.length - kept.length };
 }

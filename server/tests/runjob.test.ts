@@ -557,6 +557,30 @@ describe("runJob", () => {
     expect(result.validation.dropped.previously_ignored).toBe(1);
   });
 
+  it("never reposts a merged-in twin that comes back demoted", async () => {
+    const job = await claimedJob();
+    // mergeInto stores a folded report's verification_needed fingerprint too.
+    const demoted = fingerprint({ file: "src/app.ts", category: "bug", kind: "verification_needed", title: "b overflows for large a" });
+    await seedIgnored({
+      number: 42,
+      fingerprint: "aaaa000000000000",
+      title: "b can overflow",
+      ignoreReason: "false_positive",
+      mergedFingerprints: [DEFAULT_FINGERPRINT, demoted],
+    });
+    // An unproven blocker: the validator demotes it before the dismissal check.
+    const unproven = modelFinding({ severity: "critical", evidence: "unverified", evidenceNote: "" });
+    const { runDeps, published } = deps({}, { code_review: { findings: [unproven] }, walkthrough: WALKTHROUGH });
+
+    await runJob(job, runDeps);
+
+    expect(published.inline).toHaveLength(0);
+    const stored = await prisma.reviewJob.findUniqueOrThrow({ where: { id: job.id } });
+    const result = stored.result as { findings: unknown[]; validation: { dropped: Record<string, number> } };
+    expect(result.findings).toHaveLength(0);
+    expect(result.validation.dropped.previously_ignored).toBe(1);
+  });
+
   it("still reports a merged-in twin that has an open finding of its own", async () => {
     const job = await claimedJob();
     // An earlier run merged this report into the dismissed finding; a later one

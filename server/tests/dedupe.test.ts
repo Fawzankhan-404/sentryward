@@ -190,8 +190,8 @@ describe("dedupeAcrossLenses", () => {
     // the general pass's fingerprint, so a rerun that merges differently
     // still reports it under the same one.
     expect(deduped.findings.map((f) => [f.fingerprint, f.reviewer])).toEqual([["g", "invariants"]]);
-    // The general pass reported it too, so no lens's own limit may drop it.
-    expect([...deduped.shared]).toEqual(["g"]);
+    // It stands for every pass behind it, for the per-reviewer limits.
+    expect([...deduped.contributors.get("g")!].sort()).toEqual(["consistency", "invariants", "naming", undefined].sort());
     expect(deduped.usage.map((u) => u.purpose)).toEqual(["verify"]);
   });
 
@@ -222,7 +222,7 @@ describe("dedupeAcrossLenses", () => {
     expect(requests[0]!.prompt).toMatch(/\[0\][^\n]*\nTitle: Outcome is lost/);
     expect(deduped.findings.map((f) => f.fingerprint)).toEqual(["g"]);
     expect(deduped.findings[0]!.reviewer).toBeUndefined();
-    expect(deduped.shared.size).toBe(0);
+    expect([...deduped.contributors.get("g")!]).toEqual([undefined, "naming"]);
   });
 
   it("keeps a rule violation's rule when a stronger specialist report is kept", async () => {
@@ -329,15 +329,31 @@ describe("dedupeAcrossLenses", () => {
 
 // What a dismissal and a demotion need from a merge (lensDedupe.ts mergeInto).
 describe("merged fingerprints", () => {
-  it("records the folded fingerprints of a title merge, never the kept one", () => {
+  // What a folded report's fingerprint becomes if it comes back alone and demoted.
+  const demoted = (f: Finding) => fingerprint({ file: f.file, category: f.category, kind: "verification_needed", title: f.title });
+
+  it("records the folded fingerprints of a title merge, demoted ones included, never the kept one", () => {
     const twin = finding({ reviewer: "naming", severity: "major", title: "A running draft can overwrite the privacy decision", fingerprint: "n" });
     const merged = mergeAcrossLenses([general, twin], config);
-    expect(merged.findings.map((f) => [f.fingerprint, f.mergedFingerprints])).toEqual([["g", ["n"]]]);
+    expect(merged.findings.map((f) => [f.fingerprint, f.mergedFingerprints])).toEqual([["g", ["n", demoted(twin)].sort()]]);
   });
 
   it("collects every fingerprint of a model merge, across both steps", async () => {
     const deduped = await run([general, naming, invariants, callSite], { groups: [[0, 1, 2, 3]] }).result;
-    expect(deduped.findings.map((f) => [f.fingerprint, f.mergedFingerprints])).toEqual([["g", ["c", "i", "n"]]]);
+    const folded = ["c", "i", "n", ...[naming, invariants, callSite].map(demoted)].sort();
+    expect(deduped.findings.map((f) => [f.fingerprint, f.mergedFingerprints])).toEqual([["g", folded]]);
+  });
+
+  it("keeps a merged finding under the kind it shows", () => {
+    const real = (title: string, kind: Finding["kind"]) => fingerprint({ file: general.file, category: "logic", kind, title });
+    // The general pass's report was demoted; the specialist's stronger one was not.
+    const weak = finding({ kind: "verification_needed", fingerprint: real(general.title, "verification_needed") });
+    const strong = finding({ ...invariants, fingerprint: real(invariants.title, "potential_issue") });
+    const [merged] = mergeAcrossLenses([weak, { ...strong, title: "A running draft can overwrite a privacy decision already saved" }], config).findings;
+    expect(merged!.kind).toBe("potential_issue");
+    // What the general pass's report is when it comes back undemoted, alone or merged.
+    expect(merged!.fingerprint).toBe(real(general.title, "potential_issue"));
+    expect(merged!.mergedFingerprints).toContain(real(general.title, "verification_needed"));
   });
 
   it("leaves an unmerged finding without them", () => {

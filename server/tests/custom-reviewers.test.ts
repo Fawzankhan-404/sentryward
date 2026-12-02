@@ -241,14 +241,34 @@ describe("capPerReviewer", () => {
     ], cfg);
     expect(lensed.merged).toBe(1);
     // Kept under the general pass's fingerprint (lensDedupe.ts, mergeInto).
-    expect([...lensed.shared]).toEqual(["g"]);
-    const capped = capPerReviewer(lensed.findings, cfg, lensed.shared);
+    expect([...lensed.contributors.get("g")!]).toEqual([undefined, "api-contracts"]);
+    const capped = capPerReviewer(lensed.findings, cfg, lensed.contributors);
     // c3 is the reviewer's alone, so its limit still drops it.
     expect(capped.findings.map((f) => [f.fingerprint, f.reviewer])).toEqual([
       ["c2", "api-contracts"],
       ["g", "api-contracts"],
     ]);
     expect(capped.overLimit).toBe(1);
+  });
+
+  it("keeps a merge of two reviewers' reports while either has room", () => {
+    const cfg = withReviewers([reviewer({ maxFindings: 1 }), reviewer({ id: "security-team", name: "Security", maxFindings: 1 })]);
+    const full = finding({ title: "Status code changed", reviewer: "api-contracts", severity: "critical", fingerprint: "c1" });
+    // api-contracts' stronger report, merged with security-team's.
+    const merged = finding({ title: "The response drops the id field", reviewer: "api-contracts", fingerprint: "m" });
+    const contributors = new Map([["m", new Set(["api-contracts", "security-team"])]]);
+    const capped = capPerReviewer([full, merged], cfg, contributors);
+    expect(capped.findings.map((f) => f.fingerprint)).toEqual(["c1", "m"]);
+
+    // security-team used its slot on the merge, so its own next report is over.
+    const own = finding({ title: "Token logged", reviewer: "security-team", severity: "minor", fingerprint: "s1" });
+    expect(capPerReviewer([full, merged, own], cfg, contributors)).toMatchObject({ overLimit: 1 });
+
+    // Every reviewer behind it is at its limit.
+    const other = finding({ title: "Token logged", reviewer: "security-team", severity: "critical", fingerprint: "s0" });
+    const dropped = capPerReviewer([full, other, merged], cfg, contributors);
+    expect(dropped.findings.map((f) => f.fingerprint)).toEqual(["c1", "s0"]);
+    expect(dropped.overLimit).toBe(1);
   });
 });
 
