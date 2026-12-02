@@ -4,9 +4,11 @@ import { markersIn, REPLY_MARKER } from "../review/core/markers.ts";
 import type { RepoWithConnection, WebhookOutcome } from "./providers/types.ts";
 
 // "/sentryward remember <convention>" comments, queued for the worker to draft
-// into a rule suggestion (worker/runRemember.ts). Whether the workspace takes
-// suggestions, and how many it has taken, is decided there, so the reply can
-// say why nothing was drafted and the webhook answers quickly.
+// into a rule suggestion (worker/runRemember.ts). How many the workspace has
+// taken is decided there, so the reply can say why nothing was drafted and the
+// webhook answers quickly. Whether it takes suggestions at all is checked here
+// too: with them off the words are never stored, and the worker only posts the
+// fixed answer for the outcome recorded with the row.
 
 export interface RememberRequestInput {
   repo: RepoWithConnection;
@@ -37,20 +39,33 @@ export async function recordRememberRequest(input: RememberRequestInput): Promis
     return { body: { outcome: "ignored" } };
   }
   if (!(await input.allowed())) return { body: { outcome: "not_allowed" } };
-  // One row per forge comment: a redelivery inserts nothing.
-  const created = await prisma.rememberRequest.createMany({
-    data: [
-      {
-        repositoryId: repo.id,
-        number,
-        commentId,
-        threadId: input.threadId ?? null,
-        file: input.file ?? null,
-        actor,
-        text,
-      },
-    ],
-    skipDuplicates: true,
+  const created = await prisma.$transaction(async (tx) => {
+    // Under a share lock on the workspace row: turning suggestions off updates
+    // it before deleting or blanking the stored requests, so either that waits
+    // for this insert and removes its text, or this sees the new setting. FOR
+    // KEY SHARE would not conflict with that update.
+    const [workspace] = await tx.$queryRaw<{ enabled: boolean }[]>`
+      SELECT rule_suggestions_enabled AS enabled FROM workspaces
+      WHERE id = ${repo.connection.workspaceId}::uuid
+      FOR SHARE
+    `;
+    const enabled = workspace?.enabled === true;
+    // One row per forge comment: a redelivery inserts nothing.
+    return tx.rememberRequest.createMany({
+      data: [
+        {
+          repositoryId: repo.id,
+          number,
+          commentId,
+          threadId: input.threadId ?? null,
+          file: input.file ?? null,
+          actor,
+          text: enabled ? text : "",
+          ...(enabled ? {} : { outcome: "turned_off" as const }),
+        },
+      ],
+      skipDuplicates: true,
+    });
   });
   return { body: { outcome: created.count ? "remember_queued" : "duplicate" } };
 }

@@ -84,6 +84,22 @@ describe("Rule suggestions page", () => {
     expect(screen.getByText("Never call the database from a controller")).toBeInTheDocument()
   })
 
+  it("says where a /sentryward remember request went once retention removed it", async () => {
+    const requested: RuleSuggestion = {
+      ...suggestion,
+      id: "s-4",
+      source: "command",
+      rule: { ...suggestion.rule, id: "no-db-in-controllers" },
+      evidence: { findingIds: [], commentIds: [], changes: 1, excerpts: [] },
+    }
+    mockApi({ ...base, [PENDING]: list([requested]) })
+    renderWithProviders(<App />, { route: "/rule-suggestions" })
+
+    expect(await screen.findByText("no-db-in-controllers")).toBeInTheDocument()
+    await userEvent.click(screen.getByRole("button", { name: "Requested with /sentryward remember" }))
+    expect(screen.getByText("The excerpts were removed by the workspace's retention period.")).toBeInTheDocument()
+  })
+
   it("loads older suggestions a page at a time", async () => {
     const older = { ...suggestion, id: "s-2", rule: { ...suggestion.rule, id: "no-raw-sql" } }
     mockApi({

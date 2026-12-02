@@ -22,7 +22,11 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   suggestions page shows the request as their evidence. Request text is deleted
   with stored review comments, by retention and when suggestions are turned
   off; a request being worked on at that moment loses its text at once and
-  saves nothing, and its row goes at the next retention pass.
+  saves nothing, and its row goes at the next retention pass. A command
+  received while suggestions are off is recorded without its text. A draft
+  matching an existing or pending rule is declined even if the model drafts it,
+  and an invalid optional part of a draft (such as a bad pattern) is dropped
+  without losing the rest.
 - Automatic approval. With `output.approval.enabled` on (**Approve clean
   reviews** on the Display tab, off by default) a clean review approves the
   PR/MR (a GitHub `APPROVE` review at the head commit, a GitLab approval pinned

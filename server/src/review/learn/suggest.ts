@@ -143,22 +143,34 @@ function overlap(a: Set<string>, b: Set<string>): number {
   return shared;
 }
 
+function sameRule(rule: DiscardedRule, other: DiscardedRule, byId: boolean): boolean {
+  const pattern = rule.pattern?.trim();
+  if (pattern && other.pattern?.trim() === pattern) return true;
+  if (byId) {
+    const id = ruleTerms(rule.id);
+    const otherId = ruleTerms(other.id);
+    if (Math.min(id.size, otherId.size) >= MIN_ID_TERMS && overlap(id, otherId) === Math.min(id.size, otherId.size)) return true;
+  }
+  const description = ruleTerms(firstSentence(rule.description));
+  const otherDescription = ruleTerms(firstSentence(other.description));
+  const shared = overlap(description, otherDescription);
+  const union = description.size + otherDescription.size - shared;
+  return union > 0 && shared / union >= DESCRIPTION_SIMILARITY;
+}
+
 // Whether a draft is a discarded rule again: the same pattern, an id whose
 // words all appear in the other's ("db-in-handlers", "no-db-calls-in-handlers"),
 // or a first sentence sharing most of its words.
 export function matchesDiscarded(rule: DiscardedRule, discarded: readonly DiscardedRule[]): boolean {
-  const id = ruleTerms(rule.id);
-  const description = ruleTerms(firstSentence(rule.description));
-  const pattern = rule.pattern?.trim();
-  return discarded.some((other) => {
-    if (pattern && other.pattern?.trim() === pattern) return true;
-    const otherId = ruleTerms(other.id);
-    if (Math.min(id.size, otherId.size) >= MIN_ID_TERMS && overlap(id, otherId) === Math.min(id.size, otherId.size)) return true;
-    const otherDescription = ruleTerms(firstSentence(other.description));
-    const shared = overlap(description, otherDescription);
-    const union = description.size + otherDescription.size - shared;
-    return union > 0 && shared / union >= DESCRIPTION_SIMILARITY;
-  });
+  return discarded.some((other) => sameRule(rule, other, true));
+}
+
+// Whether a rule the workspace has (or has pending) already says what a draft
+// says: the same pattern or a first sentence sharing most of its words. Ids
+// are left out: a different rule that happens to share a name is renamed, not
+// dropped.
+export function coversRule(rule: DiscardedRule, rules: readonly DiscardedRule[]): boolean {
+  return rules.some((other) => sameRule(rule, other, false));
 }
 
 export interface DraftSuggestion {

@@ -153,6 +153,7 @@ describe("parseRememberCommand", () => {
 describe("webhook intake", () => {
   it("queues a request from a GitHub pull request comment, once per comment", async () => {
     const repo = await githubRepo();
+    await enable();
     vi.stubGlobal("fetch", fetchStub([GH_TOKEN, ...ghRoles()]).fetch);
 
     const first = await sendGithub("issue_comment", issueComment(`/sentryward remember ${CONVENTION}`));
@@ -164,6 +165,18 @@ describe("webhook intake", () => {
       { repositoryId: repo.id, number: 42, commentId: "501", threadId: null, file: null, actor: "alice", text: CONVENTION, status: "queued" },
     ]);
     expect(await prisma.reviewJob.count()).toBe(0);
+  });
+
+  it("records a command without its text while suggestions are off", async () => {
+    const repo = await githubRepo();
+    vi.stubGlobal("fetch", fetchStub([GH_TOKEN, ...ghRoles()]).fetch);
+
+    const res = await sendGithub("issue_comment", issueComment(`/sentryward remember ${CONVENTION}`));
+
+    expect(res.body.outcome).toBe("remember_queued");
+    expect(await prisma.rememberRequest.findMany()).toMatchObject([
+      { repositoryId: repo.id, commentId: "501", text: "", outcome: "turned_off", status: "queued" },
+    ]);
   });
 
   it("refuses someone without push access, and ignores the bot's own comments", async () => {
@@ -342,6 +355,19 @@ describe("worker", () => {
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "done", outcome: "turned_off", text: "" });
   });
 
+  it("answers a request recorded while suggestions were off, even once they are on", async () => {
+    const repo = await githubRepo();
+    await enable();
+    const { model, forge, runDeps } = deps(drafted());
+
+    await runRemember(await queued(repo.id, { text: "", outcome: "turned_off" }), runDeps);
+
+    expect(model.requests).toHaveLength(0);
+    expect(await prisma.ruleSuggestion.count()).toBe(0);
+    expect(forge.replyToThread.mock.calls[0]![2]).toContain("Rule suggestions are turned off");
+    expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "done", outcome: "turned_off", text: "" });
+  });
+
   it("answers with usage for a bare command", async () => {
     const repo = await githubRepo();
     await enable();
@@ -444,6 +470,51 @@ describe("worker", () => {
     const suggestion = await prisma.ruleSuggestion.findFirstOrThrow({ where: { source: "command" } });
     expect(suggestion.rule).toMatchObject({ id: "no-db-in-controllers-2" });
     expect(suggestion.rule).not.toHaveProperty("pattern");
+    // Only the invalid part goes: dropping the paths too would widen the rule.
+    expect(suggestion.rule).toMatchObject({ paths: ["src/controllers/**"] });
+  });
+
+  it("declines a rule an existing one already states, under another id", async () => {
+    const repo = await githubRepo();
+    await prisma.workspace.update({
+      where: { id: workspaceId },
+      data: {
+        ruleSuggestionsEnabled: true,
+        reviewSettings: { llm: { connection: "anthropic" }, rules: [{ id: "layering", description: "Do not call the database from a controller.", severity: "minor" }] },
+      },
+    });
+    const { model, forge, runDeps } = deps(drafted());
+
+    await runRemember(await queued(repo.id), runDeps);
+
+    expect(model.requests).toHaveLength(1);
+    expect(await prisma.ruleSuggestion.count()).toBe(0);
+    expect(forge.replyToThread.mock.calls[0]![2]).toContain("No rule was drafted");
+    expect(await prisma.rememberRequest.findFirst()).toMatchObject({ outcome: "declined", reason: "an existing or pending rule already covers this one." });
+  });
+
+  it("declines a rule that became pending during the model call, rather than renaming it", async () => {
+    const repo = await githubRepo();
+    await enable();
+    const { model, runDeps } = deps(drafted());
+    const generate: typeof model.generate = async (req) => {
+      await prisma.ruleSuggestion.create({
+        data: {
+          workspaceId,
+          source: "command",
+          rule: { id: "no-db-in-controllers", description: "Do not call the database from a controller.", severity: "minor" },
+          rationale: "r",
+          evidence: { findingIds: [], commentIds: [], changes: 1, excerpts: [] },
+          model: "m",
+        },
+      });
+      return model.generate(req);
+    };
+
+    await runRemember(await queued(repo.id), { ...runDeps, generateFor: () => generate });
+
+    expect(await prisma.ruleSuggestion.count()).toBe(1);
+    expect(await prisma.rememberRequest.findFirst()).toMatchObject({ outcome: "declined", reason: "an existing or pending rule already covers this one." });
   });
 
   // The documented limits, as literals: a change to either must change this test.
@@ -472,6 +543,38 @@ describe("worker", () => {
     await runRemember(await queued(repo.id, { commentId: "702" }), sixth.runDeps);
     expect(sixth.model.requests).toHaveLength(0);
     expect(sixth.forge.replyToThread.mock.calls[0]![2]).toContain("already asked to remember 5 conventions today");
+  });
+
+  it("admits one of two requests made at the same moment as the fifth", async () => {
+    const repo = await githubRepo();
+    await enable();
+    await oldRequests(repo.id, 4);
+    const at = new Date();
+    await prisma.rememberRequest.createMany({
+      data: ["801", "802"].map((commentId) => ({ repositoryId: repo.id, number: 42, commentId, threadId: "700", actor: "alice", text: CONVENTION, createdAt: at })),
+    });
+    const claimed = [(await claimNextRemember())!, (await claimNextRemember())!];
+    const { model, runDeps } = deps(drafted());
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let calls = 0;
+    // Both runs are past their count before either saves.
+    const generate: typeof model.generate = async (req) => {
+      calls++;
+      await held;
+      return model.generate(req);
+    };
+
+    const runs = claimed.map((r) => runRemember(r, { ...runDeps, generateFor: () => generate }));
+    await vi.waitFor(async () => {
+      expect(calls + (await prisma.rememberRequest.count({ where: { outcome: "limited" } }))).toBe(2);
+    });
+    release();
+    await Promise.all(runs);
+
+    expect(await prisma.ruleSuggestion.count({ where: { source: "command" } })).toBe(1);
+    const outcomes = await prisma.rememberRequest.findMany({ where: { commentId: { in: ["801", "802"] } }, select: { outcome: true } });
+    expect(outcomes.map((row) => row.outcome).sort()).toEqual(["drafted", "limited"]);
   });
 
   it("allows 20 pending command suggestions per workspace", async () => {
@@ -627,6 +730,11 @@ describe("worker", () => {
       20,
     );
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "failed", outcome: null });
+    // Logged by class only: an error object may carry the request body.
+    const logged = vi.mocked(console.error).mock.calls.flat();
+    expect(logged.some((arg) => arg instanceof Error)).toBe(false);
+    expect(logged.join(" ")).toContain("RememberTimeout");
+    expect(logged.join(" ")).not.toContain(CONVENTION);
 
     release();
     await expect(background).rejects.toThrow();
@@ -662,9 +770,43 @@ describe("privacy", () => {
   it("turning suggestions off blanks a running request's text and keeps its row", async () => {
     const repo = await githubRepo();
     await enable();
-    await prisma.rememberRequest.create({ data: { repositoryId: repo.id, number: 42, commentId: "1", actor: "alice", text: CONVENTION, status: "running" } });
+    await prisma.rememberRequest.createMany({
+      data: [
+        { repositoryId: repo.id, number: 42, commentId: "1", actor: "alice", text: CONVENTION, status: "running" },
+        { repositoryId: repo.id, number: 42, commentId: "2", actor: "alice", text: CONVENTION, status: "queued" },
+      ],
+    });
 
     const res = await request(app).put("/api/rule-suggestions/settings").set("Cookie", cookie).send({ enabled: false, minEvidence: 5, excludedReviewers: [] });
+
+    expect(res.status).toBe(200);
+    expect(await prisma.rememberRequest.findMany({ select: { status: true, text: true } })).toEqual([{ status: "running", text: "" }]);
+  });
+
+  it("turning suggestions off forgets a request claimed while it runs", async () => {
+    const repo = await githubRepo();
+    await enable();
+    await prisma.rememberRequest.create({ data: { repositoryId: repo.id, number: 42, commentId: "1", actor: "alice", text: CONVENTION } });
+    // The claim lands between the turn-off's delete and its blanking: hold
+    // the request row, let the turn-off start, then claim and let go.
+    let releaseRow!: () => void;
+    const rowHeld = new Promise<void>((resolve) => (releaseRow = resolve));
+    let rowLocked!: () => void;
+    const locked = new Promise<void>((resolve) => (rowLocked = resolve));
+    const holder = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM remember_requests FOR UPDATE`;
+      rowLocked();
+      await rowHeld;
+      await tx.rememberRequest.updateMany({ data: { status: "running", attempts: 1 } });
+    });
+    await locked;
+
+    const turnOff = request(app).put("/api/rule-suggestions/settings").set("Cookie", cookie).send({ enabled: false, minEvidence: 5, excludedReviewers: [] }).then((res) => res);
+    // Long enough for the turn-off to reach the held row.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    releaseRow();
+    await holder;
+    const res = await turnOff;
 
     expect(res.status).toBe(200);
     expect(await prisma.rememberRequest.findMany({ select: { status: true, text: true } })).toEqual([{ status: "running", text: "" }]);

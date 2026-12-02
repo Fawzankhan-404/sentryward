@@ -5,7 +5,7 @@ import { prisma } from "../lib/prisma.ts";
 import { ruleSchema, type Rule } from "../review/config/schema.ts";
 import { REPLY_MARKER } from "../review/core/markers.ts";
 import type { ForgeRef } from "../review/core/models.ts";
-import { matchesDiscarded, repoLabel, type StoredEvidence } from "../review/learn/suggest.ts";
+import { coversRule, matchesDiscarded, repoLabel, type StoredEvidence } from "../review/learn/suggest.ts";
 import { abortableGenerate, createGenerate, type ApiKeys, type Endpoint, type Generate, type ProviderBaseUrls } from "../review/llm/providers.ts";
 import { draftRememberedRule } from "../review/llm/ruleSuggest.ts";
 import { BRAND_FOOTER } from "../review/render/markdown.ts";
@@ -45,6 +45,7 @@ const LIMIT_REASONS = {
 const KNOWN_LIMIT_REASONS = new Set<string>(Object.values(LIMIT_REASONS));
 
 const DISCARDED_REASON = "an admin already rejected a rule like this one.";
+const COVERED_REASON = "an existing or pending rule already covers this one.";
 
 export interface RunRememberDeps {
   adapterFor: (connection: ForgeConnection) => Forge;
@@ -100,14 +101,20 @@ function withFooter(text: string, marker?: string): string {
   return [text, "", BRAND_FOOTER, REPLY_MARKER, ...(marker ? [marker] : [])].join("\n");
 }
 
+// Parts of a rule that can go without losing what it says.
+const OPTIONAL_RULE_FIELDS = new Set(["pattern", "good", "bad", "paths", "category"]);
+
 // The drafted rule as ruleSchema accepts it. A pattern RE2 refuses (or any
 // other invalid optional part) is dropped rather than losing the request: the
 // description still states the convention, and an admin can add a pattern.
+// Only the invalid parts go: dropping valid paths with a bad pattern would
+// widen the rule to every file.
 function validRule(draft: Record<string, unknown>): Rule | null {
   const parsed = ruleSchema.safeParse(draft);
   if (parsed.success) return parsed.data;
-  const { pattern: _pattern, good: _good, bad: _bad, paths: _paths, ...core } = draft;
-  const retried = ruleSchema.safeParse(core);
+  const invalid = new Set(parsed.error.issues.map((issue) => String(issue.path[0] ?? "")));
+  if (![...invalid].every((field) => OPTIONAL_RULE_FIELDS.has(field))) return null;
+  const retried = ruleSchema.safeParse(Object.fromEntries(Object.entries(draft).filter(([field]) => !invalid.has(field))));
   return retried.success ? retried.data : null;
 }
 
@@ -231,14 +238,17 @@ async function draft(
   if (!workspace.ruleSuggestionsEnabled) return settle("turned_off");
   if (!request.text.trim()) return settle("declined");
 
-  const earlier = await prisma.rememberRequest.count({
-    where: {
-      repositoryId: request.repositoryId,
-      number: request.number,
-      id: { not: request.id },
-      createdAt: { gte: new Date(request.createdAt.getTime() - REQUEST_WINDOW_MS), lte: request.createdAt },
-    },
-  });
+  // Compared in the database against this row's own timestamp, which has
+  // microseconds a Date drops, and ordered by id on a tie, so of any two
+  // requests exactly one counts the other.
+  const [{ earlier }] = await prisma.$queryRaw<[{ earlier: number }]>`
+    SELECT count(*)::int AS earlier
+    FROM remember_requests r, remember_requests me
+    WHERE me.id = ${request.id}::uuid
+      AND r.repository_id = me.repository_id AND r.number = me.number
+      AND r.created_at >= me.created_at - ${REQUEST_WINDOW_MS / 1000} * interval '1 second'
+      AND (r.created_at, r.id) < (me.created_at, me.id)
+  `;
   if (earlier >= MAX_REQUESTS_PER_CHANGE) return settle("limited", LIMIT_REASONS.change);
   // A fast path that saves a model call; the save counts again under lock.
   const pendingCommandSuggestions = (db: Prisma.TransactionClient) =>
@@ -296,6 +306,8 @@ async function draft(
   const rule = validRule(drafted.rule);
   if (!rule) return settle("declined", "the drafted rule was not valid.");
   if (matchesDiscarded(rule, known.allDiscarded)) return settle("declined", DISCARDED_REASON);
+  // The prompt asks the model to decline these; it may not.
+  if (coversRule(rule, known.existingRules)) return settle("declined", COVERED_REASON);
 
   return prisma.$transaction(async (tx) => {
     // FOR NO KEY UPDATE, not FOR SHARE: share locks are compatible, so two
@@ -321,6 +333,7 @@ async function draft(
     if ((await pendingCommandSuggestions(tx)) >= MAX_PENDING_COMMAND_SUGGESTIONS) return settle("limited", LIMIT_REASONS.pending, tx);
     const fresh = await knownRules(tx, workspaceId, current.review_settings);
     if (matchesDiscarded(rule, fresh.allDiscarded)) return settle("declined", DISCARDED_REASON, tx);
+    if (coversRule(rule, fresh.existingRules)) return settle("declined", COVERED_REASON, tx);
     const final = { ...rule, id: freeId(rule.id, fresh.takenIds) };
     const excerpt: StoredEvidence["excerpts"][number] = {
       kind: "request",

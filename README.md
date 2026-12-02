@@ -2028,16 +2028,21 @@ the change or on a diff line:
   as a pending suggestion for the repository it was asked on. Approving works as
   for any suggestion, and the rule can be edited first. The model may decline a
   request that is not an enforceable code convention, only asks to silence
-  findings, or repeats an existing rule. A rule an admin already discarded is
-  declined too. A clashing id gets a `-2`, `-3`... suffix, and a pattern RE2
-  rejects is dropped.
+  findings, or repeats an existing rule. A draft that says what an existing or
+  pending rule says (the same pattern or a near-identical first sentence), or
+  that an admin already discarded, is declined too, even if the model drafted
+  it. A different rule with a clashing id gets a `-2`, `-3`... suffix, and an
+  invalid optional part (such as a pattern RE2 rejects) is dropped on its own,
+  keeping the rest, such as its paths.
 - Sentryward answers in the diff thread, or with a comment of its own for a
   comment on the change. The answer is fixed text saying only whether a rule
   was drafted or which kind of reason stopped it (suggestions off, privacy
   settings, a limit, or declined); it never quotes the model, since the model
-  saw rules from every repository in the workspace. The drafted rule and the
-  model's reasoning are on the Rule suggestions page. An answer that cannot be
-  posted is retried (up to `WORKER_MAX_ATTEMPTS`) without drafting again.
+  saw rules from every repository in the workspace. The Rule suggestions page
+  shows the drafted rule, a fixed rationale ("Requested with /sentryward
+  remember.") and the request as its evidence; the model's own reason is kept
+  only with the request, never shown. An answer that cannot be posted is
+  retried (up to `WORKER_MAX_ATTEMPTS`) without drafting again.
   People without push access get no answer.
 - Limits: 5 requests per change a day, and 20 command suggestions pending per
   workspace, counted again under a workspace lock when the suggestion is saved.
@@ -2046,8 +2051,9 @@ the change or on a diff line:
   from suggestions, as comment excerpts are). A request the worker is running
   at that moment loses its text at once, stops before or during its model call,
   and saves nothing, even if suggestions are turned back on meanwhile; its row
-  goes at the next retention pass. A request found with suggestions off keeps
-  no text either. The suggestion's rationale names no person or change.
+  goes at the next retention pass. A command received while suggestions are
+  off is recorded without its text, only to answer that they are off. The
+  suggestion's rationale names no person or change.
 
 ### Static analysis findings
 

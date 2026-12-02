@@ -217,8 +217,14 @@ export async function saveRuleSuggestionSettings(req: Request, res: Response) {
       // also what stops that run: runRemember.ts checks it before and during
       // the model call and again under lock before saving, so turning
       // suggestions back on meanwhile does not revive the request.
-      await tx.rememberRequest.updateMany({ where: { ...inWorkspace, status: "running" }, data: { text: "" } });
+      // Delete first, then blank every row left whatever its status: a claim
+      // (queued to running) or retry (running to queued) racing this moves a
+      // row out of the delete's reach, but the blanking waits on that row's lock
+      // and catches it. A row the delete holds is skipped by the claim's SKIP
+      // LOCKED. New requests read these settings under a share lock on the
+      // workspace row (rememberRequests.ts), which the update above holds.
       await tx.rememberRequest.deleteMany({ where: { ...inWorkspace, status: { not: "running" } } });
+      await tx.rememberRequest.updateMany({ where: inWorkspace, data: { text: "" } });
       await stripCommentExcerpts(tx, workspaceId, undefined, { requests: true });
     } else if (excludedReviewers.length) {
       // An excluded reviewer's comments are not kept, including those already

@@ -13,6 +13,25 @@ const ABORT_GRACE_MS = 30 * 1000;
 
 const RUN_TIMEOUT = Symbol("run-timeout");
 
+class RememberTimeout extends Error {
+  override name = "RememberTimeout";
+  constructor() {
+    super("Remember request exceeded the maximum run time");
+  }
+}
+
+// What the log may say about a failure: its class and status, never its
+// message or other fields. A provider error keeps the request body (the
+// convention, the file and the workspace's rules), and a Prisma validation
+// error prints the arguments it was given.
+function failureKind(err: unknown): string {
+  if (!(err instanceof Error)) return typeof err;
+  const { statusCode, code } = err as { statusCode?: unknown; code?: unknown };
+  return [err.name, typeof statusCode === "number" ? `status ${statusCode}` : null, typeof code === "string" ? `code ${code}` : null]
+    .filter(Boolean)
+    .join(", ");
+}
+
 function after(ms: number): { done: Promise<typeof RUN_TIMEOUT>; clear: () => void } {
   let timer: NodeJS.Timeout | undefined;
   const done = new Promise<typeof RUN_TIMEOUT>((resolve) => {
@@ -41,20 +60,20 @@ export async function executeRemember(
       // time is failed regardless; its writes are tied to this claim
       // (runRemember.ts decide and the save's row lock), so none lands after
       // that. A forge call already in flight cannot be recalled.
-      controller.abort(new Error("Remember request exceeded the maximum run time"));
+      controller.abort(new RememberTimeout());
       grace = after(graceMs);
       const settled = await Promise.race([running.then(() => "ok" as const), grace.done]);
       if (settled === "ok") {
         console.log(`[worker] handled remember request ${request.id} after its bound`);
         return;
       }
-      throw new Error("Remember request exceeded the maximum run time");
+      throw new RememberTimeout();
     }
     console.log(`[worker] handled remember request ${request.id}`);
   } catch (err) {
-    console.error(`[worker] remember request ${request.id} failed`, err);
+    console.error(`[worker] remember request ${request.id} failed: ${failureKind(err)}`);
     await finishRemember(request.id, { status: "failed", error: err instanceof Error ? err.message : String(err) }, request.attempts).catch(
-      (failErr) => console.error(`[worker] could not record failure for remember request ${request.id}`, failErr),
+      (failErr) => console.error(`[worker] could not record failure for remember request ${request.id}: ${failureKind(failErr)}`),
     );
   } finally {
     bound.clear();
