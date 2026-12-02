@@ -211,20 +211,21 @@ export async function saveRuleSuggestionSettings(req: Request, res: Response) {
     const inWorkspace = { repository: { connection: { workspaceId } } };
     if (!enabled) {
       await tx.reviewComment.deleteMany({ where: inWorkspace });
-      // Remember requests hold people's words as well. One the worker is
-      // running keeps its row (the worker still has to finish it, and
-      // retention removes it later) but loses its text now. The blank text is
-      // also what stops that run: runRemember.ts checks it before and during
-      // the model call and again under lock before saving, so turning
-      // suggestions back on meanwhile does not revive the request.
-      // Delete first, then blank every row left whatever its status: a claim
-      // (queued to running) or retry (running to queued) racing this moves a
-      // row out of the delete's reach, but the blanking waits on that row's lock
-      // and catches it. A row the delete holds is skipped by the claim's SKIP
-      // LOCKED. New requests read these settings under a share lock on the
-      // workspace row (rememberRequests.ts), which the update above holds.
-      await tx.rememberRequest.deleteMany({ where: { ...inWorkspace, status: { not: "running" } } });
-      await tx.rememberRequest.updateMany({ where: inWorkspace, data: { text: "" } });
+      // Remember requests hold people's words as well, so every one loses its
+      // text now. The rows stay: each is the only record that its forge
+      // comment was handled, so a redelivered webhook inserts nothing (and
+      // posts nothing) while it lasts; retention deletes them later. One not
+      // yet decided is decided now as turned off, so the worker posts that
+      // answer rather than reading the blank text as a bare command.
+      // A request the worker is running keeps going until its next check:
+      // runRemember.ts checks the text before and during the model call and
+      // again under lock before saving, so turning suggestions back on
+      // meanwhile does not revive it. The second update catches a row the
+      // worker decided between the two (it waits on this transaction's lock).
+      // New requests read these settings under a share lock on the workspace
+      // row (rememberRequests.ts), which the update above holds.
+      await tx.rememberRequest.updateMany({ where: { ...inWorkspace, outcome: null }, data: { outcome: "turned_off", text: "" } });
+      await tx.rememberRequest.updateMany({ where: { ...inWorkspace, text: { not: "" } }, data: { text: "" } });
       await stripCommentExcerpts(tx, workspaceId, undefined, { requests: true });
     } else if (excludedReviewers.length) {
       // An excluded reviewer's comments are not kept, including those already
@@ -240,6 +241,23 @@ export async function saveRuleSuggestionSettings(req: Request, res: Response) {
       });
       await tx.reviewComment.deleteMany({ where });
       if (cited.length) await stripCommentExcerpts(tx, workspaceId, cited.map((row) => row.suggestionId!));
+      // Their "/sentryward remember" requests too, as turning suggestions off
+      // does: the text goes, the row stays as the comment's receipt, and one
+      // not yet decided is answered as excluded.
+      const byActor = {
+        ...inWorkspace,
+        OR: excludedReviewers.map((login) => ({ actor: { equals: login, mode: "insensitive" as const } })),
+      };
+      const requested = await tx.rememberRequest.findMany({
+        where: { ...byActor, suggestionId: { not: null } },
+        select: { suggestionId: true },
+        distinct: ["suggestionId"],
+      });
+      await tx.rememberRequest.updateMany({ where: { ...byActor, outcome: null }, data: { outcome: "excluded", text: "" } });
+      await tx.rememberRequest.updateMany({ where: { ...byActor, text: { not: "" } }, data: { text: "" } });
+      if (requested.length) {
+        await stripCommentExcerpts(tx, workspaceId, requested.map((row) => row.suggestionId!), { requests: true });
+      }
     }
   });
   res.json(await settingsBody(workspaceId));

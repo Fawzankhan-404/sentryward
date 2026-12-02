@@ -1,14 +1,31 @@
+import { lockChange } from "../lib/changeLock.ts";
 import { prisma } from "../lib/prisma.ts";
 import { parseRememberCommand } from "../lib/webhook.ts";
 import { markersIn, REPLY_MARKER } from "../review/core/markers.ts";
+import { ruleHistoryCutoff } from "../worker/retention.ts";
+import { policyFor } from "./privacyPolicy.ts";
 import type { RepoWithConnection, WebhookOutcome } from "./providers/types.ts";
+import { authoredAt } from "./reviewComments.ts";
 
 // "/sentryward remember <convention>" comments, queued for the worker to draft
-// into a rule suggestion (worker/runRemember.ts). How many the workspace has
-// taken is decided there, so the reply can say why nothing was drafted and the
-// webhook answers quickly. Whether it takes suggestions at all is checked here
-// too: with them off the words are never stored, and the worker only posts the
-// fixed answer for the outcome recorded with the row.
+// into a rule suggestion (worker/runRemember.ts). What can be decided without
+// a model is decided here, under the locks that make it hold, and stored as
+// the row's outcome: suggestions off, an excluded reviewer, or the per-change
+// limit. Those rows keep no text, and the worker only posts the fixed answer
+// for the outcome recorded with them.
+
+// Requests per change in a day, decided as they arrive (one at a time per
+// change, under a lock), so the order they arrived in decides which are
+// refused, however many deliveries race.
+export const MAX_REQUESTS_PER_CHANGE = 5;
+export const REQUEST_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+// Why a request was limited. Stored as the reason and posted as is, so only
+// these fixed sentences ever reach the change.
+export const LIMIT_REASONS = {
+  change: `This change already asked to remember ${MAX_REQUESTS_PER_CHANGE} conventions today; try again tomorrow.`,
+  pending: "This workspace has too many rules waiting for an admin; try again once some are reviewed.",
+} as const;
 
 export interface RememberRequestInput {
   repo: RepoWithConnection;
@@ -23,6 +40,9 @@ export interface RememberRequestInput {
   // Whether the login is Sentryward's own. Only meaningful where the
   // connection posts as an account of its own; markers cover the rest.
   isSelf: boolean;
+  // When the forge says the comment was written: a redelivery can come long
+  // after, past the retention period that would have deleted the request.
+  createdAt?: string | null;
   // Whether the author may push: only they may ask for a team rule, as only
   // they may start a review. Asked last, as it may cost a forge call.
   allowed: () => Promise<boolean>;
@@ -39,18 +59,44 @@ export async function recordRememberRequest(input: RememberRequestInput): Promis
     return { body: { outcome: "ignored" } };
   }
   if (!(await input.allowed())) return { body: { outcome: "not_allowed" } };
+  // A comment already past the retention period (a redelivery of one whose
+  // request retention deleted, say) is not taken: storing it would bring back
+  // words the policy removed, and nothing is left to show it was handled.
+  const now = new Date();
+  const createdAt = authoredAt(input.createdAt, now);
+  const policy = await policyFor(repo.connection.workspaceId);
+  if (createdAt < ruleHistoryCutoff(policy.retentionDays, now)) return { body: { outcome: "skipped" } };
   const created = await prisma.$transaction(async (tx) => {
-    // Under a share lock on the workspace row: turning suggestions off updates
-    // it before deleting or blanking the stored requests, so either that waits
-    // for this insert and removes its text, or this sees the new setting. FOR
-    // KEY SHARE would not conflict with that update.
-    const [workspace] = await tx.$queryRaw<{ enabled: boolean }[]>`
-      SELECT rule_suggestions_enabled AS enabled FROM workspaces
+    // Under a share lock on the workspace row: turning suggestions off (or
+    // excluding a reviewer) updates it before blanking the stored requests,
+    // so either that waits for this insert and removes its text, or this sees
+    // the new settings. FOR KEY SHARE would not conflict with that update.
+    const [workspace] = await tx.$queryRaw<{ enabled: boolean; excluded: string[] }[]>`
+      SELECT rule_suggestions_enabled AS enabled, rule_suggestions_excluded_reviewers AS excluded
+      FROM workspaces
       WHERE id = ${repo.connection.workspaceId}::uuid
       FOR SHARE
     `;
-    const enabled = workspace?.enabled === true;
-    // One row per forge comment: a redelivery inserts nothing.
+    const excluded = workspace?.excluded.some((login) => login.toLowerCase() === actor.toLowerCase()) ?? false;
+    // One request per change at a time, held to commit, so each counts every
+    // earlier one: counting committed rows from the worker could miss one
+    // inserted, but not yet committed, by a delivery that started first.
+    await lockChange(tx, "remember", repo.id, number);
+    const [{ recent }] = await tx.$queryRaw<[{ recent: number }]>`
+      SELECT count(*)::int AS recent FROM remember_requests
+      WHERE repository_id = ${repo.id}::uuid AND number = ${number}
+        AND created_at >= now() - ${REQUEST_WINDOW_MS / 1000} * interval '1 second'
+    `;
+    const decided = !workspace?.enabled
+      ? { outcome: "turned_off" }
+      : excluded
+        ? { outcome: "excluded" }
+        : recent >= MAX_REQUESTS_PER_CHANGE
+          ? { outcome: "limited", reason: LIMIT_REASONS.change }
+          : null;
+    // One row per forge comment: a redelivery inserts nothing while this row
+    // lasts. Turning suggestions off blanks it rather than deleting it, so it
+    // stays until retention, and the check above refuses anything older.
     return tx.rememberRequest.createMany({
       data: [
         {
@@ -60,8 +106,9 @@ export async function recordRememberRequest(input: RememberRequestInput): Promis
           threadId: input.threadId ?? null,
           file: input.file ?? null,
           actor,
-          text: enabled ? text : "",
-          ...(enabled ? {} : { outcome: "turned_off" as const }),
+          text: decided ? "" : text,
+          createdAt,
+          ...(decided ?? {}),
         },
       ],
       skipDuplicates: true,

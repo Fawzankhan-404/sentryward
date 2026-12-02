@@ -114,7 +114,7 @@ function Evidence({ suggestion }: { suggestion: RuleSuggestion }) {
             })}
           </ul>
         ) : (
-          <p className="text-muted-foreground">The excerpts were removed by the workspace&apos;s retention period.</p>
+          <p className="text-muted-foreground">No excerpts are stored for this suggestion.</p>
         )}
       </CollapsibleContent>
     </Collapsible>

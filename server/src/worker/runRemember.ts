@@ -5,7 +5,7 @@ import { prisma } from "../lib/prisma.ts";
 import { ruleSchema, type Rule } from "../review/config/schema.ts";
 import { REPLY_MARKER } from "../review/core/markers.ts";
 import type { ForgeRef } from "../review/core/models.ts";
-import { coversRule, matchesDiscarded, repoLabel, type StoredEvidence } from "../review/learn/suggest.ts";
+import { coversRule, matchesDiscarded, repoLabel, rulesApplyingTo, type StoredEvidence } from "../review/learn/suggest.ts";
 import { abortableGenerate, createGenerate, type ApiKeys, type Endpoint, type Generate, type ProviderBaseUrls } from "../review/llm/providers.ts";
 import { draftRememberedRule } from "../review/llm/ruleSuggest.ts";
 import { BRAND_FOOTER } from "../review/render/markdown.ts";
@@ -13,6 +13,7 @@ import { adapterForConnection, type Forge } from "../services/forge.ts";
 import { llmCredentialsFor } from "../services/llm.ts";
 import { auditedGenerate } from "../services/llmAudit.ts";
 import { policyFor, type EffectivePolicy } from "../services/privacyPolicy.ts";
+import { LIMIT_REASONS } from "../services/rememberRequests.ts";
 import { CLOSE_CHECK_INTERVAL_MS, watchForClose } from "./closeWatch.ts";
 import type { LlmCredentials } from "./llmEndpoint.ts";
 import { finishRemember, retryRemember } from "./rememberQueue.ts";
@@ -22,28 +23,20 @@ import { knownRules, workspaceSuggestModel } from "./ruleSuggestions.ts";
 // suggestion for an admin (controllers/ruleSuggestions.controller.ts), then
 // answers on the change. Nothing reaches a config layer from here.
 
-// Requests per change in a day, counting earlier ones only, so the order they
-// arrived in decides which are refused, however many workers run.
-export const MAX_REQUESTS_PER_CHANGE = 5;
-const REQUEST_WINDOW_MS = 24 * 60 * 60 * 1000;
+// The per-change limit is decided as requests arrive (services/rememberRequests.ts).
 // Pending suggestions from the command a workspace may hold: each one is an
 // admin decision, and each request a model call.
 export const MAX_PENDING_COMMAND_SUGGESTIONS = 20;
-// The model's reason for declining, kept on the request (never posted).
-const MAX_REASON_CHARS = 500;
-
-export type RememberOutcome = "drafted" | "turned_off" | "declined" | "blocked" | "limited";
+export type RememberOutcome = "drafted" | "turned_off" | "excluded" | "declined" | "blocked" | "limited";
 
 export const USAGE = "Use `/sentryward remember <convention>`, for example `/sentryward remember Never call the database from a controller.`";
 
-// Why a request was limited. Stored as the reason and posted as is, so only
-// these fixed sentences ever reach the change.
-const LIMIT_REASONS = {
-  change: `This change already asked to remember ${MAX_REQUESTS_PER_CHANGE} conventions today; try again tomorrow.`,
-  pending: "This workspace has too many rules waiting for an admin; try again once some are reviewed.",
-} as const;
+// Only these fixed limit sentences are ever posted as a reason.
 const KNOWN_LIMIT_REASONS = new Set<string>(Object.values(LIMIT_REASONS));
 
+// Reasons kept on the request for a decline Sentryward made itself. Only
+// fixed text is stored: the model's own reason for declining could quote the
+// request, and would outlive its text once suggestions are turned off.
 const DISCARDED_REASON = "an admin already rejected a rule like this one.";
 const COVERED_REASON = "an existing or pending rule already covers this one.";
 
@@ -88,8 +81,10 @@ export function rememberAnswer(outcome: RememberOutcome, reason?: string | null)
       ].join("\n");
     case "turned_off":
       return "Rule suggestions are turned off for this workspace, so nothing was saved. A workspace admin can turn them on under Rule suggestions.";
+    case "excluded":
+      return "This workspace does not take rule suggestions from this account, so nothing was saved.";
     case "blocked":
-      return "This workspace's privacy settings do not allow the model rule suggestions are drafted with, so nothing was saved.";
+      return "This workspace's privacy settings do not allow the model used for rule suggestions, so no rule was drafted.";
     case "limited":
       return reason && KNOWN_LIMIT_REASONS.has(reason) ? reason : "Too many requests to remember a convention; try again later.";
     case "declined":
@@ -137,20 +132,25 @@ class StaleRun extends Error {
 
 // Stores the outcome, for this claim only: a run that outlived its bound (and
 // was failed, or claimed again) must not decide over its successor. Turning
-// suggestions off is answered by forgetting the words: the row stays for the
-// reply and its idempotency, the text does not.
+// suggestions off, or excluding the author, is answered by forgetting the
+// words: the row stays for the reply and its idempotency, the text does not.
 async function decide(request: RememberRequest, outcome: RememberOutcome, reason?: string | null, db: Prisma.TransactionClient = prisma) {
   const updated = await db.rememberRequest.updateMany({
     where: { id: request.id, status: "running", attempts: request.attempts },
-    data: { outcome, reason: reason ?? null, ...(outcome === "turned_off" ? { text: "" } : {}) },
+    data: { outcome, reason: reason ?? null, ...(outcome === "turned_off" || outcome === "excluded" ? { text: "" } : {}) },
   });
   if (updated.count === 0) throw new StaleRun();
 }
 
+function isExcluded(excluded: readonly string[], actor: string): boolean {
+  return excluded.some((login) => login.toLowerCase() === actor.toLowerCase());
+}
+
 // Whether this claim of the request may still go on: suggestions are on, and
 // the row is still running under this claim with its text. Turning suggestions
-// off blanks a running request's text (saveRuleSuggestionSettings), so
-// turning them back on before the next check does not make it wanted again.
+// off, or excluding the author, blanks a running request's text
+// (saveRuleSuggestionSettings), so undoing that before the next check does not
+// make it wanted again.
 async function stillWanted(db: Prisma.TransactionClient, request: RememberRequest, workspaceId: string): Promise<boolean> {
   const rows = await db.$queryRaw<{ id: string }[]>`
     SELECT r.id FROM remember_requests r, workspaces w
@@ -235,21 +235,20 @@ async function draft(
     return { outcome, reason };
   };
 
+  // Why a request stopped being wanted during the run: its author was
+  // excluded, or suggestions were turned off (also when turned back on since,
+  // as its text is gone either way).
+  const unwanted = async (): Promise<RememberOutcome> => {
+    const current = await prisma.workspace.findUnique({
+      where: { id: workspaceId },
+      select: { ruleSuggestionsEnabled: true, ruleSuggestionsExcludedReviewers: true },
+    });
+    return current?.ruleSuggestionsEnabled && isExcluded(current.ruleSuggestionsExcludedReviewers, request.actor) ? "excluded" : "turned_off";
+  };
   if (!workspace.ruleSuggestionsEnabled) return settle("turned_off");
+  if (isExcluded(workspace.ruleSuggestionsExcludedReviewers, request.actor)) return settle("excluded");
   if (!request.text.trim()) return settle("declined");
 
-  // Compared in the database against this row's own timestamp, which has
-  // microseconds a Date drops, and ordered by id on a tie, so of any two
-  // requests exactly one counts the other.
-  const [{ earlier }] = await prisma.$queryRaw<[{ earlier: number }]>`
-    SELECT count(*)::int AS earlier
-    FROM remember_requests r, remember_requests me
-    WHERE me.id = ${request.id}::uuid
-      AND r.repository_id = me.repository_id AND r.number = me.number
-      AND r.created_at >= me.created_at - ${REQUEST_WINDOW_MS / 1000} * interval '1 second'
-      AND (r.created_at, r.id) < (me.created_at, me.id)
-  `;
-  if (earlier >= MAX_REQUESTS_PER_CHANGE) return settle("limited", LIMIT_REASONS.change);
   // A fast path that saves a model call; the save counts again under lock.
   const pendingCommandSuggestions = (db: Prisma.TransactionClient) =>
     db.ruleSuggestion.count({ where: { workspaceId, status: "pending", source: "command" } });
@@ -263,11 +262,15 @@ async function draft(
   }
   const { config, llm, guard, fallbackModels } = setup;
   const known = await knownRules(prisma, workspaceId, workspace.reviewSettings);
+  // Only rules that reach this repository count as already covering the
+  // request, in the prompt and in the checks: a rule in another repository
+  // says nothing about this one.
+  const applying = rulesApplyingTo(known.scopedRules, repo.id, undefined);
 
   // Suggestions may have been turned off since the first check. Checked again
   // now, the last moment before the request text is sent, and while the model
   // answers, aborting the call (fallbacks included) once it is not wanted.
-  if (!(await stillWanted(prisma, request, workspaceId))) return settle("turned_off");
+  if (!(await stillWanted(prisma, request, workspaceId))) return settle(await unwanted());
   const watch = watchForClose(
     async () => !(await stillWanted(prisma, request, workspaceId)),
     deps.checkIntervalMs ?? CLOSE_CHECK_INTERVAL_MS,
@@ -289,25 +292,24 @@ async function draft(
         repository,
         number: request.number,
         file: request.file,
-        existingRules: known.existingRules,
+        existingRules: applying,
         discarded: known.discarded,
       },
       { ...config, llm: { ...config.llm, fallbackModels } },
     );
   } catch (err) {
-    if (watch.signal.aborted && !signal?.aborted) return settle("turned_off");
+    if (watch.signal.aborted && !signal?.aborted) return settle(await unwanted());
     throw err;
   } finally {
     watch.stop();
   }
   signal?.throwIfAborted();
-  const reason = drafted.reason.slice(0, MAX_REASON_CHARS) || null;
-  if (!drafted.rule) return settle("declined", reason);
+  if (!drafted.rule) return settle("declined");
   const rule = validRule(drafted.rule);
   if (!rule) return settle("declined", "the drafted rule was not valid.");
   if (matchesDiscarded(rule, known.allDiscarded)) return settle("declined", DISCARDED_REASON);
   // The prompt asks the model to decline these; it may not.
-  if (coversRule(rule, known.existingRules)) return settle("declined", COVERED_REASON);
+  if (coversRule(rule, rulesApplyingTo(known.scopedRules, repo.id, rule.paths))) return settle("declined", COVERED_REASON);
 
   return prisma.$transaction(async (tx) => {
     // FOR NO KEY UPDATE, not FOR SHARE: share locks are compatible, so two
@@ -316,24 +318,25 @@ async function draft(
     // both, and with saving the settings, which updates this row before
     // deleting what suggestions stored: either that waits for this commit and
     // removes what it writes, or this sees it.
-    const [current] = await tx.$queryRaw<{ enabled: boolean; review_settings: unknown }[]>`
-      SELECT rule_suggestions_enabled AS enabled, review_settings
+    const [current] = await tx.$queryRaw<{ enabled: boolean; excluded: string[]; review_settings: unknown }[]>`
+      SELECT rule_suggestions_enabled AS enabled, rule_suggestions_excluded_reviewers AS excluded, review_settings
       FROM workspaces WHERE id = ${workspaceId}::uuid FOR NO KEY UPDATE
     `;
     // The request under this claim, as stillWanted reads it: a blank text
-    // means suggestions were turned off during the model call, even if they
-    // are on again now.
+    // means suggestions were turned off (or the author excluded) during the
+    // model call, even if that was undone since.
     const [row] = await tx.$queryRaw<{ status: string; attempts: number; text: string }[]>`
       SELECT status::text AS status, attempts, text FROM remember_requests WHERE id = ${request.id}::uuid FOR UPDATE
     `;
     if (!row || row.status !== "running" || row.attempts !== request.attempts) throw new StaleRun();
+    if (current?.enabled && isExcluded(current.excluded, request.actor)) return settle("excluded", null, tx);
     if (!current?.enabled || row.text !== request.text) return settle("turned_off", null, tx);
     // Everything below may have changed during the model call: suggestions
     // created by other requests, a rule discarded or approved meanwhile.
     if ((await pendingCommandSuggestions(tx)) >= MAX_PENDING_COMMAND_SUGGESTIONS) return settle("limited", LIMIT_REASONS.pending, tx);
     const fresh = await knownRules(tx, workspaceId, current.review_settings);
     if (matchesDiscarded(rule, fresh.allDiscarded)) return settle("declined", DISCARDED_REASON, tx);
-    if (coversRule(rule, fresh.existingRules)) return settle("declined", COVERED_REASON, tx);
+    if (coversRule(rule, rulesApplyingTo(fresh.scopedRules, repo.id, rule.paths))) return settle("declined", COVERED_REASON, tx);
     const final = { ...rule, id: freeId(rule.id, fresh.takenIds) };
     const excerpt: StoredEvidence["excerpts"][number] = {
       kind: "request",
@@ -360,8 +363,8 @@ async function draft(
     });
     await tx.rememberRequest.update({
       where: { id: request.id },
-      data: { outcome: "drafted", reason, suggestionId: suggestion.id },
+      data: { outcome: "drafted", reason: null, suggestionId: suggestion.id },
     });
-    return { outcome: "drafted" as const, reason };
+    return { outcome: "drafted" as const, reason: null };
   });
 }

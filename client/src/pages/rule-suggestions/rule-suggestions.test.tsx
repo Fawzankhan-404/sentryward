@@ -84,7 +84,7 @@ describe("Rule suggestions page", () => {
     expect(screen.getByText("Never call the database from a controller")).toBeInTheDocument()
   })
 
-  it("says where a /sentryward remember request went once retention removed it", async () => {
+  it("shows a /sentryward remember suggestion whose request excerpt is gone", async () => {
     const requested: RuleSuggestion = {
       ...suggestion,
       id: "s-4",
@@ -97,7 +97,7 @@ describe("Rule suggestions page", () => {
 
     expect(await screen.findByText("no-db-in-controllers")).toBeInTheDocument()
     await userEvent.click(screen.getByRole("button", { name: "Requested with /sentryward remember" }))
-    expect(screen.getByText("The excerpts were removed by the workspace's retention period.")).toBeInTheDocument()
+    expect(screen.getByText("No excerpts are stored for this suggestion.")).toBeInTheDocument()
   })
 
   it("loads older suggestions a page at a time", async () => {

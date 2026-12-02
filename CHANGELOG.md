@@ -19,14 +19,21 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   privacy settings, declined, or over the limits of 5 requests per change a day
   and 20 pending per workspace); it never posts model output. An answer that
   cannot be posted is retried. Suggestions record their source, and the Rule
-  suggestions page shows the request as their evidence. Request text is deleted
-  with stored review comments, by retention and when suggestions are turned
-  off; a request being worked on at that moment loses its text at once and
-  saves nothing, and its row goes at the next retention pass. A command
-  received while suggestions are off is recorded without its text. A draft
+  suggestions page shows the request as their evidence. Requests are deleted
+  with stored review comments by retention; turning suggestions off blanks their
+  text (and strips it from suggestions) but keeps the rows, so a redelivered
+  webhook stays a no-op until retention removes them. A request being worked
+  on at that moment saves nothing. A comment older than the retention period
+  is not stored, and a command received while suggestions are off is recorded
+  without its text. A draft
   matching an existing or pending rule is declined even if the model drafts it,
   and an invalid optional part of a draft (such as a bad pattern) is dropped
-  without losing the rest.
+  without losing the rest. Only rules that apply to the request's repository
+  (and, for folder or path-limited rules, the draft's paths) count as already
+  covering it. Reviewers excluded from rule suggestions are excluded from the
+  command too, and excluding one blanks their stored requests. The per-change
+  limit is decided as requests arrive, under a per-change lock. The model's
+  reason for declining is not kept.
 - Automatic approval. With `output.approval.enabled` on (**Approve clean
   reviews** on the Display tab, off by default) a clean review approves the
   PR/MR (a GitHub `APPROVE` review at the head commit, a GitLab approval pinned

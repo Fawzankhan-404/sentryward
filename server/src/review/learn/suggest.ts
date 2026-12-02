@@ -1,4 +1,4 @@
-import { ruleSchema, type Rule } from "../config/schema.ts";
+import { directoryContains, ruleSchema, type Rule } from "../config/schema.ts";
 
 // Rule suggestions learned from review history (worker/ruleSuggestions.ts).
 // Pure: what to send the model, and which of its drafts hold up. Nothing here
@@ -165,12 +165,38 @@ export function matchesDiscarded(rule: DiscardedRule, discarded: readonly Discar
   return discarded.some((other) => sameRule(rule, other, true));
 }
 
+// A rule with the paths it is limited to, if any.
+export type PathedRule = DiscardedRule & Pick<Rule, "paths">;
+
+// A known rule and where it applies: the workspace's global settings (no
+// repositoryId), a repository's settings, or one of its folders.
+export type ScopedRule = PathedRule & { repositoryId?: string; directory?: string };
+
+// The known rules that apply to a rule for one repository: global ones, that
+// repository's own, and a folder's only when every path the draft names sits
+// inside that folder (a draft without paths covers the whole repository,
+// which a folder rule does not).
+export function rulesApplyingTo(rules: readonly ScopedRule[], repositoryId: string, paths: readonly string[] | undefined): PathedRule[] {
+  return rules.filter((rule) => {
+    if (!rule.repositoryId) return true;
+    if (rule.repositoryId !== repositoryId) return false;
+    if (rule.directory === undefined) return true;
+    return !!paths?.length && paths.every((path) => directoryContains(rule.directory!, path));
+  });
+}
+
 // Whether a rule the workspace has (or has pending) already says what a draft
 // says: the same pattern or a first sentence sharing most of its words. Ids
 // are left out: a different rule that happens to share a name is renamed, not
-// dropped.
-export function coversRule(rule: DiscardedRule, rules: readonly DiscardedRule[]): boolean {
-  return rules.some((other) => sameRule(rule, other, false));
+// dropped. A rule limited to some paths only covers a draft limited to those
+// paths too. The caller passes only rules that apply where the draft would
+// (rulesApplyingTo): one in another repository covers nothing here.
+export function coversRule(rule: PathedRule, rules: readonly PathedRule[]): boolean {
+  return rules.some((other) => {
+    if (!sameRule(rule, other, false)) return false;
+    if (!other.paths?.length) return true;
+    return !!rule.paths?.length && rule.paths.every((path) => other.paths!.includes(path));
+  });
 }
 
 export interface DraftSuggestion {

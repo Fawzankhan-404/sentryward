@@ -904,11 +904,14 @@ enum RememberRequestStatus {
 
 // A "/sentryward remember <convention>" comment, queued by the webhook and
 // drafted into a rule suggestion by the worker (worker/runRemember.ts). One
-// row per forge comment, so a redelivered webhook queues nothing new.
+// row per forge comment, so a redelivered webhook queues nothing new: turning
+// suggestions off blanks the text but keeps the row, which retention deletes.
 model RememberRequest {
   id           String                @id @default(uuid()) @db.Uuid
   repositoryId String                @map("repository_id") @db.Uuid
   number       Int
+  // GitHub: an issue comment's id, or "review:<id>" for a review comment
+  // (the two are numbered separately). GitLab: the note id.
   commentId    String                @map("comment_id")
   // GitHub: the thread's root comment id. GitLab: the discussion id. Null for
   // a comment on the change itself, answered with a comment of its own.
@@ -916,12 +919,15 @@ model RememberRequest {
   file         String?
   actor        String
   // What follows the command, as written: untrusted, only ever sent to a
-  // model as data. Deleted by retention like review comments.
+  // model as data. Deleted by retention like review comments, and blanked when
+  // suggestions are turned off or the author is excluded.
   text         String
   status       RememberRequestStatus @default(queued)
-  // drafted, turned_off, declined, blocked or limited, once decided.
+  // drafted, turned_off, excluded, declined, blocked or limited, once decided.
+  // Intake decides turned_off, excluded and the per-change limit itself.
   outcome      String?
-  // Shown in the reply when nothing was drafted.
+  // Fixed text only (a limit's sentence, or why Sentryward declined); never
+  // the model's own words.
   reason       String?
   suggestionId String?               @map("suggestion_id") @db.Uuid
   replyId      String?               @map("reply_id")
@@ -929,6 +935,8 @@ model RememberRequest {
   attempts     Int                   @default(0)
   lockedAt     DateTime?             @map("locked_at") @db.Timestamptz
   finishedAt   DateTime?             @map("finished_at") @db.Timestamptz
+  // When the comment was written (by the forge's clock), so retention ages
+  // the request as it ages review comments.
   createdAt    DateTime              @default(now()) @map("created_at") @db.Timestamptz
 
   repository Repository      @relation(fields: [repositoryId], references: [id], onDelete: Cascade)

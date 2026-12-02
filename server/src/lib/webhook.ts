@@ -36,7 +36,16 @@ export const MAX_REMEMBER_CHARS = 1000;
 export function parseRememberCommand(body: string): string | null {
   const match = REMEMBER_COMMAND.exec(body);
   if (!match) return null;
-  return body.slice(match.index + match[0].length).trim().slice(0, MAX_REMEMBER_CHARS).trim();
+  return capChars(body.slice(match.index + match[0].length).trim(), MAX_REMEMBER_CHARS).trim();
+}
+
+// `slice` counts UTF-16 code units, so a cut can land between the halves of a
+// surrogate pair (an emoji, say); the lone high half is dropped with it.
+function capChars(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max);
+  const last = cut.charCodeAt(cut.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
 }
 
 // "/sentryward ignore <reason> [note]" at the start of any line of a reply on a

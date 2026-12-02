@@ -4,8 +4,12 @@ import { prisma } from "../lib/prisma.ts";
 // "/sentryward remember" requests (worker/runRemember.ts), claimed like thread
 // replies (replyQueue.ts): SKIP LOCKED so several workers never take one
 // request twice. Requests are rare and small, so there is no per-workspace limit.
+// The row is read after the claim commits, so it is only returned while it is
+// still this claim's (running, with the attempt count the claim set): a worker
+// trusts request.attempts to prove its claim, and recovery or another worker
+// could have moved the row on in between.
 export async function claimNextRemember(): Promise<RememberRequest | null> {
-  const rows = await prisma.$queryRaw<{ id: string }[]>`
+  const rows = await prisma.$queryRaw<{ id: string; attempts: number }[]>`
     UPDATE remember_requests
     SET status = 'running', locked_at = now(), attempts = attempts + 1
     WHERE id = (
@@ -15,10 +19,11 @@ export async function claimNextRemember(): Promise<RememberRequest | null> {
       FOR UPDATE SKIP LOCKED
       LIMIT 1
     )
-    RETURNING id
+    RETURNING id, attempts
   `;
   const claimed = rows[0];
-  return claimed ? prisma.rememberRequest.findUnique({ where: { id: claimed.id } }) : null;
+  if (!claimed) return null;
+  return prisma.rememberRequest.findFirst({ where: { id: claimed.id, status: "running", attempts: claimed.attempts } });
 }
 
 export interface FinishRememberInput {

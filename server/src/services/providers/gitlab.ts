@@ -165,6 +165,7 @@ export const gitlabProvider: ProviderDefinition = {
             file: attrs.position?.new_path ?? attrs.position?.old_path,
             actor: user.username,
             body: note,
+            createdAt: attrs.created_at,
             // Both connection kinds may post as the connected person, so the
             // login cannot tell the bot apart; its markers do.
             isSelf: false,

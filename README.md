@@ -2031,29 +2031,44 @@ the change or on a diff line:
   findings, or repeats an existing rule. A draft that says what an existing or
   pending rule says (the same pattern or a near-identical first sentence), or
   that an admin already discarded, is declined too, even if the model drafted
-  it. A different rule with a clashing id gets a `-2`, `-3`... suffix, and an
+  it. Only rules that apply where the draft would count as existing: the global
+  settings, the repository's own settings (unless it follows the global
+  config), a folder's when every path of the draft is inside that folder, and
+  pending suggestions for the repository or the global settings. A rule that is
+  itself limited to some paths only covers a draft limited to those paths. A different rule with a clashing id gets a `-2`, `-3`... suffix, and an
   invalid optional part (such as a pattern RE2 rejects) is dropped on its own,
   keeping the rest, such as its paths.
 - Sentryward answers in the diff thread, or with a comment of its own for a
   comment on the change. The answer is fixed text saying only whether a rule
-  was drafted or which kind of reason stopped it (suggestions off, privacy
-  settings, a limit, or declined); it never quotes the model, since the model
+  was drafted or which kind of reason stopped it (suggestions off, an excluded
+  reviewer, privacy settings, a limit, or declined); it never quotes the model, since the model
   saw rules from every repository in the workspace. The Rule suggestions page
   shows the drafted rule, a fixed rationale ("Requested with /sentryward
-  remember.") and the request as its evidence; the model's own reason is kept
-  only with the request, never shown. An answer that cannot be posted is
+  remember.") and the request as its evidence. The model's own reason for
+  declining is not stored at all. An answer that cannot be posted is
   retried (up to `WORKER_MAX_ATTEMPTS`) without drafting again.
   People without push access get no answer.
-- Limits: 5 requests per change a day, and 20 command suggestions pending per
-  workspace, counted again under a workspace lock when the suggestion is saved.
-- The request text is deleted with the stored review comments: past the
-  retention cutoff, and when suggestions are turned off (which also strips it
-  from suggestions, as comment excerpts are). A request the worker is running
-  at that moment loses its text at once, stops before or during its model call,
-  and saves nothing, even if suggestions are turned back on meanwhile; its row
-  goes at the next retention pass. A command received while suggestions are
-  off is recorded without its text, only to answer that they are off. The
-  suggestion's rationale names no person or change.
+- Limits: 5 requests per change a day, decided as each request arrives (one at
+  a time per change, so deliveries arriving together cannot get past it), and
+  20 command suggestions pending per workspace, counted again under a
+  workspace lock when the suggestion is saved. A request over the per-change
+  limit is recorded without its text.
+- Reviewers excluded from rule suggestions are excluded here too: their
+  command is recorded without its text and answered that the workspace does
+  not take suggestions from them. Excluding a reviewer later blanks their
+  stored requests and strips them from the suggestions that quote them.
+- Requests are deleted with the stored review comments past the retention
+  cutoff, aged by when the comment was written. A comment already older than
+  that when it arrives (a late redelivery, say) is not stored. Turning
+  suggestions off blanks every request's text and strips it from suggestions,
+  as comment excerpts are, but keeps the rows until retention: each row is the
+  record that its comment was handled, so a redelivered webhook queues and
+  posts nothing, even once suggestions are back on. A request not yet answered
+  is answered that suggestions are off. A request the worker is running at
+  that moment stops before or during its model call and saves nothing, even if
+  suggestions are turned back on meanwhile. A command received while
+  suggestions are off is recorded without its text, only to answer that they
+  are off. The suggestion's rationale names no person or change.
 
 ### Static analysis findings
 

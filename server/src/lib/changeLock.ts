@@ -1,7 +1,7 @@
 import type { Prisma } from "../generated/prisma/client.ts";
 import { prisma } from "./prisma.ts";
 
-type Scope = "enqueue" | "replies" | "backlog" | "approval";
+type Scope = "enqueue" | "replies" | "remember" | "backlog" | "approval";
 
 // Serializes work on one pull/merge request until the transaction ends. Each
 // kind of work has its own scope, so queueing a review never waits on a thread

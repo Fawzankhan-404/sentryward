@@ -260,11 +260,15 @@ export async function handleGithubEvent(
         return await recordRememberRequest({
           repo,
           number,
-          commentId: String(comment.id),
+          // GitHub numbers review comments and issue comments in separate
+          // sequences, so one of each can share an id: namespaced, as both
+          // share the request's one-per-comment key.
+          commentId: `review:${comment.id}`,
           threadId: threadId ?? String(comment.id),
           file: comment.path,
           actor: login,
           body: comment.body ?? "",
+          createdAt: comment.created_at,
           isSelf: comment.user?.type === "Bot",
           allowed: () => commandPermission(forge, repo, login, "remember"),
         });
@@ -333,6 +337,7 @@ export async function handleGithubEvent(
         commentId: String(comment.id),
         actor: login,
         body: comment.body ?? "",
+        createdAt: comment.created_at,
         isSelf: comment.user?.type === "Bot",
         allowed,
       });

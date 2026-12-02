@@ -336,7 +336,8 @@ export async function pruneRuleHistory(
   }
   // "/sentryward remember" requests hold a person's words too, so they go with
   // the comments and count with them. A running one is left to finish; the
-  // next pass takes it.
+  // next pass takes it. The delete repeats the whole filter, so a request a
+  // worker claims between the read and the delete is left alone too.
   const requestWhere: Prisma.RememberRequestWhereInput = {
     createdAt: { lt: cutoff },
     status: { not: "running" },
@@ -345,7 +346,7 @@ export async function pruneRuleHistory(
   for (;;) {
     const rows = await prisma.rememberRequest.findMany({ where: requestWhere, select: { id: true }, take: batchSize });
     if (rows.length) {
-      comments += (await prisma.rememberRequest.deleteMany({ where: { id: { in: rows.map((row) => row.id) } } })).count;
+      comments += (await prisma.rememberRequest.deleteMany({ where: { ...requestWhere, id: { in: rows.map((row) => row.id) } } })).count;
     }
     if (rows.length < batchSize) break;
   }
