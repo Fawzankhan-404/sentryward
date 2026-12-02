@@ -8,8 +8,8 @@ import type { ContextSource } from "../src/review/context/gather.ts";
 import type { Finding, RiskyArea } from "../src/review/core/models.ts";
 import type { AgenticRequest, AgenticResponse, GenerateAgentic } from "../src/review/llm/agentic.ts";
 import { SPECIALIST_INSTRUCTIONS, deepDecision, lensesFor } from "../src/review/llm/lenses.ts";
-import { reviewSystemPrompt } from "../src/review/llm/prompt.ts";
-import type { GenerateRequest } from "../src/review/llm/providers.ts";
+import { reviewLensPrompt, reviewSystemPrompt } from "../src/review/llm/prompt.ts";
+import type { Generate, GenerateRequest } from "../src/review/llm/providers.ts";
 import { ModelCallError } from "../src/review/llm/providers.ts";
 import { USER_PROMPT_ALLOWANCE, runReview } from "../src/review/pipeline.ts";
 import { candidateGroups } from "../src/review/validate/dedupeAcrossLenses.ts";
@@ -27,7 +27,7 @@ const deep = (specialists: Config["review"]["deep"]["specialists"], override: Co
 
 // The specialist a review request was made for, read off its system prompt.
 function specialistOf(request: GenerateRequest<unknown>): string | undefined {
-  return SPECIALISTS.find((id) => request.system?.includes(SPECIALIST_INSTRUCTIONS[id]));
+  return SPECIALISTS.find((id) => request.promptSuffix?.includes(SPECIALIST_INSTRUCTIONS[id]));
 }
 
 function finding(overrides: Partial<Finding> = {}): Finding {
@@ -234,7 +234,8 @@ describe("auto deep review", () => {
 
     const base = auto();
     const promptTokens = (runDeep: boolean) =>
-      Math.max(...lensesFor(base, runDeep).map((lens) => estimateTokens(reviewSystemPrompt(base, lens))));
+      estimateTokens(reviewSystemPrompt(base)) +
+      Math.max(...lensesFor(base, runDeep).map((lens) => estimateTokens(reviewLensPrompt(base, lens))));
     expect(promptTokens(true)).toBeGreaterThan(promptTokens(false));
     // diffTokenBudget: the ceiling less the overhead and its 2,000 safety tokens.
     const contextBudget = needed - 1 + promptTokens(true) + USER_PROMPT_ALLOWANCE + 2_000;
@@ -272,7 +273,8 @@ describe("auto deep review", () => {
 
     const base = auto();
     const promptTokens = (runDeep: boolean) =>
-      Math.max(...lensesFor(base, runDeep).map((lens) => estimateTokens(reviewSystemPrompt(base, lens))));
+      estimateTokens(reviewSystemPrompt(base)) +
+      Math.max(...lensesFor(base, runDeep).map((lens) => estimateTokens(reviewLensPrompt(base, lens))));
     const contextBudget = low - 1 + promptTokens(true) + USER_PROMPT_ALLOWANCE + 2_000;
     const tight = { ...base, llm: { ...base.llm, contextBudget } };
 
@@ -298,16 +300,17 @@ describe("specialist prompts", () => {
   it("give a specialist its own instructions instead of the team rules", () => {
     const [general, tests] = lensesFor(deep(["tests"], {}));
     const cfg = withRule({ review: { deep: { enabled: true, specialists: ["tests"] } } });
-    const generalPrompt = reviewSystemPrompt(cfg, general);
-    const testsPrompt = reviewSystemPrompt(cfg, tests);
+    const generalPrompt = reviewLensPrompt(cfg, general);
+    const testsPrompt = reviewLensPrompt(cfg, tests);
 
     expect(generalPrompt).toContain("no-console");
     expect(generalPrompt).not.toContain("Deep review pass");
     expect(testsPrompt).toContain(SPECIALIST_INSTRUCTIONS.tests);
     expect(testsPrompt).not.toContain("no-console");
-    // The shared part comes first, so both stay cacheable from one prefix.
-    const shared = reviewSystemPrompt(cfg, general).split("\n\nTeam rules")[0]!;
-    expect(testsPrompt.startsWith(shared)).toBe(true);
+    // Neither is in the system prompt, which every lens shares, so all
+    // passes over a chunk stay cacheable from one prefix.
+    expect(reviewSystemPrompt(cfg)).not.toContain("no-console");
+    expect(reviewSystemPrompt(cfg)).not.toContain(SPECIALIST_INSTRUCTIONS.tests);
   });
 });
 
@@ -317,6 +320,36 @@ describe("runReview with deep review", () => {
     await runReview({ changeSet: makeChangeSet(), config: config() }, { generate });
     expect(requests).toHaveLength(1);
     expect(specialistOf(requests[0]!)).toBeUndefined();
+  });
+
+  it("runs a chunk's general pass first, then its specialists over the same cached prefix", async () => {
+    const events: string[] = [];
+    const requests: GenerateRequest<unknown>[] = [];
+    const generate = (async (request: GenerateRequest<unknown>) => {
+      if (request.schemaName !== "code_review") throw new Error(`unexpected ${request.schemaName}`);
+      requests.push(request);
+      const lens = specialistOf(request) ?? "general";
+      events.push(`start ${lens}`);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      events.push(`end ${lens}`);
+      return { object: { findings: [] }, model: request.model, inputTokens: 100, outputTokens: 20, latencyMs: 5 };
+    }) as Generate;
+
+    await runReview({ changeSet: makeChangeSet(), config: deep(["naming", "tests"]) }, { generate, concurrency: 3 });
+
+    expect(events.slice(0, 2)).toEqual(["start general", "end general"]);
+    expect(events.slice(2, 4).sort()).toEqual(["start naming", "start tests"]);
+    // Only the lens part differs, and it comes last.
+    expect(new Set(requests.map((request) => request.system)).size).toBe(1);
+    expect(new Set(requests.map((request) => request.prompt)).size).toBe(1);
+    expect(new Set(requests.map((request) => request.promptSuffix)).size).toBe(3);
+    expect(requests.every((request) => request.cachePrefix)).toBe(true);
+  });
+
+  it("does not mark the prefix for the cache when only the general pass runs", async () => {
+    const { generate, requests } = fakeModel({ code_review: { findings: [] } });
+    await runReview({ changeSet: makeChangeSet(), config: config() }, { generate });
+    expect(requests[0]!.cachePrefix).toBe(false);
   });
 
   it("adds a pass per specialist and tags what each one found", async () => {
@@ -455,44 +488,62 @@ describe("runReview with deep review", () => {
         { term },
         { toolCallId: "t", messages: [], context: {} },
       );
-    // The general pass waits for the specialist to spend what it can, so the
+    // Two passes, as in the split-file test above. A chunk's specialist only
+    // starts once its own general pass is done, so the second chunk's general
+    // pass waits for the first chunk's specialist to spend what it can: the
     // test shows the specialist stopping at the reserve rather than the general
     // pass simply getting there first.
+    const patch = [
+      `@@ -1,2 +1,3 @@\n a\n+${"x".repeat(7000)}\n b`,
+      `@@ -100,2 +100,3 @@\n a\n+${"y".repeat(7000)}\n b`,
+    ].join("\n");
+    const changeSet = makeChangeSet([{ path: "src/big.ts", changeType: "modified", patch }]);
     let specialistDone!: () => void;
     const specialistFinished = new Promise<void>((resolve) => (specialistDone = resolve));
     const generateAgentic: GenerateAgentic = async <T>(request: AgenticRequest<T>): Promise<AgenticResponse<T>> => {
       const req = request as AgenticRequest<unknown>;
-      const specialist = req.system?.includes(SPECIALIST_INSTRUCTIONS.tests);
-      if (specialist) {
+      const specialist = !!req.promptSuffix?.includes(SPECIALIST_INSTRUCTIONS.tests);
+      const second = req.prompt.includes("yyyy");
+      if (specialist && !second) {
         for (const term of ["s1", "s2", "s3", "s4"]) await search(req, term);
         specialistDone();
-      } else {
+      } else if (!specialist && second) {
         await specialistFinished;
         for (const term of ["g1", "g2", "g3"]) await search(req, term);
       }
+      const line = second ? 101 : 2;
       const findings = specialist
-        ? [modelFinding({ title: "The new branch has no test", category: "testing", severity: "minor" })]
-        : [modelFinding()];
+        ? [modelFinding({ file: "src/big.ts", startLine: line, endLine: line, title: `No test for line ${line}`, category: "testing", severity: "minor" })]
+        : [];
       return { object: { findings } as T, model: request.model, inputTokens: 900, outputTokens: 60, latencyMs: 9, steps: 2, toolCalls: {} };
     };
 
     const result = await runReview(
       {
-        changeSet: makeChangeSet(),
-        config: deep(["tests"], { review: { context: "agentic", agent: { maxSearches: 4 } } }),
+        changeSet,
+        config: deep(["tests"], {
+          llm: { contextBudget: 4000 },
+          review: { context: "agentic", agent: { maxSearches: 4 }, requireEvidence: false },
+        }),
       },
       { generate: fakeModel({}).generate, generateAgentic, context, concurrency: 2 },
     );
 
+    expect(result.coverage.passes).toBe(2);
     // 4 searches in all: the specialist stops at 2, leaving 2 for the general
     // pass. Context gathering searches too, outside the passes' budget.
     expect(searched.filter((term) => /^[sg]\d$/.test(term))).toEqual(["s1", "s2", "g1", "g2"]);
     expect(result.status).toBe("completed");
     expect(result.findings.map((f) => [f.title, f.reviewer])).toEqual([
-      ["b overflows for large a", undefined],
-      ["The new branch has no test", "tests"],
+      ["No test for line 2", "tests"],
+      ["No test for line 101", "tests"],
     ]);
-    expect(result.usage.filter((call) => call.purpose === "review").map((call) => call.lens)).toEqual([undefined, "tests"]);
+    expect(result.usage.filter((call) => call.purpose === "review").map((call) => call.lens)).toEqual([
+      undefined,
+      undefined,
+      "tests",
+      "tests",
+    ]);
   });
 
   it("merges a specialist's rewording of a general finding, but not a different problem", async () => {

@@ -17,14 +17,14 @@ import {
   type ToolAnnotation,
   type Walkthrough,
 } from "./core/models.ts";
-import { mapLimit } from "./core/mapLimit.ts";
+import { limiter } from "./core/mapLimit.ts";
 import { contextTokenBudget, estimateTokens, diffTokenBudget } from "./context/budget.ts";
 import { planChunks, type Chunk } from "./context/chunk.ts";
 import { gatherContext, type ContextSource, type ReachedCaller } from "./context/gather.ts";
 import { diffAreas, floorBlastRadius, MAX_RISKY_AREAS, riskyAreas, withReach } from "./context/risk.ts";
 import { classifyFiles } from "./context/ignore.ts";
 import { agentFilesChars, type AgentFile } from "./context/agentFiles.ts";
-import { MAX_MANIFEST_CHARS, MAX_REJECTED_CHARS, reviewSystemPrompt, type ManifestEntry } from "./llm/prompt.ts";
+import { MAX_MANIFEST_CHARS, MAX_REJECTED_CHARS, reviewLensPrompt, reviewSystemPrompt, type ManifestEntry } from "./llm/prompt.ts";
 import { reservedBudget, searchBudget } from "./agent/tools.ts";
 import { ToolsUnsupportedError, toolsUnsupportedWarning, type GenerateAgentic } from "./llm/agentic.ts";
 import { reviewChunkAgentic } from "./llm/agenticReview.ts";
@@ -190,7 +190,8 @@ export async function runReview(input: RunReviewInput, deps: ReviewDeps): Promis
   // much of the window is kept free of diff.
   const planFor = (forLenses: Lens[]) => {
     let overhead =
-      Math.max(...forLenses.map((lens) => estimateTokens(reviewSystemPrompt(config, lens)))) +
+      estimateTokens(reviewSystemPrompt(config)) +
+      Math.max(...forLenses.map((lens) => estimateTokens(reviewLensPrompt(config, lens)))) +
       USER_PROMPT_ALLOWANCE +
       // Only a review asked for a focus sends that section, so only it pays.
       (input.focus ? Math.ceil(MAX_FOCUS / 4) : 0) +
@@ -308,9 +309,21 @@ export async function runReview(input: RunReviewInput, deps: ReviewDeps): Promis
   type PassOutcome =
     | { chunk: Chunk; lens: Lens; review: ChunkReview; error?: undefined; spent?: undefined }
     | { chunk: Chunk; lens: Lens; review?: undefined; error: string; spent: LlmUsage[] };
-  const reviewPass = async (chunk: Chunk, lens: Lens): Promise<PassOutcome> => {
+  const reviewPass = async (chunk: Chunk, lens: Lens, cachePrefix: boolean): Promise<PassOutcome> => {
     const review = () =>
-      reviewChunk(deps.generate, changeSet, chunk, chunks.length, config, input.rejectedFindings, manifest, input.focus, lens, input.agentFiles);
+      reviewChunk(
+        deps.generate,
+        changeSet,
+        chunk,
+        chunks.length,
+        config,
+        input.rejectedFindings,
+        manifest,
+        input.focus,
+        lens,
+        input.agentFiles,
+        cachePrefix,
+      );
     if (!agentic) return { chunk, lens, review: await review() };
     try {
       const { toolContext, ...result } = await reviewChunkAgentic(
@@ -356,16 +369,38 @@ export async function runReview(input: RunReviewInput, deps: ReviewDeps): Promis
     if (passes.length > 0) report({ stage: "reviewing", passes: { done: passesDone, total: passes.length } });
   };
   reportPasses();
-  const outcomes = await mapLimit(passes, deps.concurrency ?? 3, async ({ chunk, lens }): Promise<PassOutcome> => {
-    try {
-      return await reviewPass(chunk, lens);
-    } catch (err) {
-      return { chunk, lens, error: errorMessage(err), spent: failedUsage(spentBy(err), "review", chunk.index) };
-    } finally {
-      passesDone += 1;
-      reportPasses();
-    }
-  });
+  const limit = limiter(deps.concurrency ?? 3);
+  const passesPerChunk = new Map<number, number>();
+  for (const { chunk } of passes) passesPerChunk.set(chunk.index, (passesPerChunk.get(chunk.index) ?? 0) + 1);
+  const runPass = ({ chunk, lens }: { chunk: Chunk; lens: Lens }): Promise<PassOutcome> =>
+    limit(async () => {
+      try {
+        return await reviewPass(chunk, lens, (passesPerChunk.get(chunk.index) ?? 0) > 1);
+      } catch (err) {
+        return { chunk, lens, error: errorMessage(err), spent: failedUsage(spentBy(err), "review", chunk.index) };
+      } finally {
+        passesDone += 1;
+        reportPasses();
+      }
+    });
+  // Every lens over a chunk sends the same prefix (system prompt, diff,
+  // context; the lens part comes last), so the chunk's general pass runs
+  // first and warms the provider's prompt cache, then its other lenses run
+  // together and read the prefix from it. Passes started together would each
+  // miss. All general passes are queued before any other lens, so they still
+  // go first; a chunk's other lenses join the queue once its general pass has
+  // settled, failed or not (runPass never rejects).
+  const generalFor = new Map<number, Promise<PassOutcome>>();
+  for (const pass of passes) {
+    if (pass.lens.kind === "general") generalFor.set(pass.chunk.index, runPass(pass));
+  }
+  const outcomes = await Promise.all(
+    passes.map((pass) => {
+      if (pass.lens.kind === "general") return generalFor.get(pass.chunk.index)!;
+      const warm = generalFor.get(pass.chunk.index);
+      return warm ? warm.then(() => runPass(pass)) : runPass(pass);
+    }),
+  );
   // A specialist's or custom reviewer's calls are tagged so their cost can be
   // told apart.
   const tagLens = (lens: Lens, entries: LlmUsage[]): LlmUsage[] =>

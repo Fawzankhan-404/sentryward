@@ -2768,8 +2768,8 @@ describe("privacy policy", () => {
     const { runDeps, model } = deps(
       { "base:.sentryward.yaml": 'review:\n  verify: "off"\n  deep:\n    enabled: true\n    specialists: [boundaries]\n' },
       {
-        code_review: (request: { system?: string }) =>
-          request.system?.includes(SPECIALIST_INSTRUCTIONS.boundaries)
+        code_review: (request: { promptSuffix?: string }) =>
+          request.promptSuffix?.includes(SPECIALIST_INSTRUCTIONS.boundaries)
             ? { findings: [modelFinding({ title: "Integer addition loses precision past 2^53", category: "logic" })] }
             : { findings: [modelFinding()] },
         finding_duplicates: { groups: [[0, 1]] },
@@ -2808,8 +2808,8 @@ describe("trial runs", () => {
     const { runDeps, model, published } = deps(
       {},
       {
-        code_review: (request: { system?: string }) =>
-          request.system?.includes('Team-defined reviewer "API contracts"')
+        code_review: (request: { promptSuffix?: string }) =>
+          request.promptSuffix?.includes('Team-defined reviewer "API contracts"')
             ? { findings: [modelFinding({ title: "The response drops a field" })] }
             : { findings: [] },
         walkthrough: WALKTHROUGH,

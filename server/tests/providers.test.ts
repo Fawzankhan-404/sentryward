@@ -177,6 +177,34 @@ describe("createGenerate with an endpoint", () => {
     expect(calls[0]!.url).toBe("http://router.test/v1/messages");
   });
 
+  it("marks the shared prefix for Anthropic's cache and sends the suffix after it", async () => {
+    const { fetch, calls } = fetchStub([{ method: "POST", url: /^http:\/\/router\.test\/v1\/messages$/, status: 400 }]);
+    vi.stubGlobal("fetch", fetch);
+
+    const generate = createGenerate({}, { baseUrl: "http://router.test/v1" });
+    await expect(
+      generate({ ...request("anthropic/claude-sonnet-5-5"), promptSuffix: "lens", cachePrefix: true }),
+    ).rejects.toThrow();
+
+    const body = JSON.parse(calls[0]!.body!);
+    expect(body.system).toEqual([expect.objectContaining({ cache_control: { type: "ephemeral" } })]);
+    expect(body.messages[0].content).toEqual([
+      { type: "text", text: "p", cache_control: { type: "ephemeral" } },
+      { type: "text", text: "lens" },
+    ]);
+  });
+
+  it("leaves the cache unmarked when no other call reuses the prefix", async () => {
+    const { fetch, calls } = fetchStub([{ method: "POST", url: /^http:\/\/router\.test\/v1\/messages$/, status: 400 }]);
+    vi.stubGlobal("fetch", fetch);
+
+    const generate = createGenerate({}, { baseUrl: "http://router.test/v1" });
+    await expect(generate({ ...request("anthropic/claude-sonnet-5-5"), promptSuffix: "lens" })).rejects.toThrow();
+
+    expect(calls[0]!.body!).not.toContain("cache_control");
+    expect(JSON.parse(calls[0]!.body!).messages[0].content).toHaveLength(2);
+  });
+
   it("uses an Ollama credential host through chat completions without a key", async () => {
     const { fetch, calls } = fetchStub([
       streamRoute(/^http:\/\/ollama\.test\/v1\/chat\/completions$/, '{"ok":true}'),

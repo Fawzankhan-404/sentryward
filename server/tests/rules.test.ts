@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseRepoFile } from "../src/review/config/repoFile.ts";
 import { resolveConfig } from "../src/review/config/resolve.ts";
 import type { Config, ConfigOverride, Rule } from "../src/review/config/schema.ts";
-import { reviewSystemPrompt, verifyUserPrompt } from "../src/review/llm/prompt.ts";
+import { reviewLensPrompt, reviewSystemPrompt, verifyUserPrompt } from "../src/review/llm/prompt.ts";
 import { repairReviewOutput } from "../src/review/llm/schemas.ts";
 import { runReview } from "../src/review/pipeline.ts";
 import { inlineBody } from "../src/review/publish/inline.ts";
@@ -198,18 +198,18 @@ describe("model-checked rules", () => {
   const changeSet = makeChangeSet();
   const withRules = (rules: Rule[], override: ConfigOverride = {}) => config({ ...override, rules });
 
-  it("lists rules without a pattern in the system prompt", () => {
-    const prompt = reviewSystemPrompt(
-      withRules([
-        rule({ id: "thin-controllers", paths: ["src/**"], bad: "prisma.user.find()" }),
-        rule({ id: "no-b", pattern: "const b" }),
-      ]),
-    );
+  it("lists rules without a pattern after the diff, outside the shared system prompt", () => {
+    const cfg = withRules([
+      rule({ id: "thin-controllers", paths: ["src/**"], bad: "prisma.user.find()" }),
+      rule({ id: "no-b", pattern: "const b" }),
+    ]);
+    const prompt = reviewLensPrompt(cfg);
+    expect(reviewSystemPrompt(cfg)).not.toContain("thin-controllers");
     expect(prompt).toContain("- id: thin-controllers (severity major, category maintainability)");
     expect(prompt).toContain("applies to: src/**");
     expect(prompt).toContain("Violating example:\n      prisma.user.find()");
     expect(prompt).not.toContain("id: no-b");
-    expect(reviewSystemPrompt(config())).not.toContain("Team rules");
+    expect(reviewLensPrompt(config())).toBe("");
   });
 
   it("files a finding that names a rule under the rule", () => {
