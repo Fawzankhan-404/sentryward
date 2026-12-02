@@ -29,6 +29,7 @@ import { waitForLockWaiter } from "./helpers/locks.ts";
 import { holdChangeLock } from "../src/lib/changeLock.ts";
 import { mergePolicy, OPEN_LAYER, type PolicyLayer } from "../src/services/privacyPolicy.ts";
 import { WALKTHROUGH, fakeModel, modelFinding } from "./helpers/model.ts";
+import { SPECIALIST_INSTRUCTIONS } from "../src/review/llm/lenses.ts";
 import { EVERY_OUTPUT } from "./helpers/output.ts";
 
 let repositoryId: string;
@@ -2675,6 +2676,29 @@ describe("privacy policy", () => {
     const text = JSON.stringify(rows);
     expect(text).not.toContain("overflows");
     expect(text).not.toContain("src/app.ts");
+  });
+
+  it("files the duplicate check under verify", async () => {
+    const job = await claimedJob();
+    const { runDeps, model } = deps(
+      { "base:.sentryward.yaml": 'review:\n  verify: "off"\n  deep:\n    enabled: true\n    specialists: [boundaries]\n' },
+      {
+        code_review: (request: { system?: string }) =>
+          request.system?.includes(SPECIALIST_INSTRUCTIONS.boundaries)
+            ? { findings: [modelFinding({ title: "Integer addition loses precision past 2^53", category: "logic" })] }
+            : { findings: [modelFinding()] },
+        finding_duplicates: { groups: [[0, 1]] },
+        walkthrough: WALKTHROUGH,
+      },
+    );
+
+    await runJob(job, runDeps);
+
+    expect(model.requests.filter((request) => request.schemaName === "finding_duplicates")).toHaveLength(1);
+    const purposes = (await auditRows(job.id)).map((row) => row.purpose);
+    // Verification is off, so the only verify row is the duplicate check.
+    expect(purposes.filter((purpose) => purpose === "verify")).toHaveLength(1);
+    expect(purposes).not.toContain("finding_duplicates");
   });
 
   it("records a failed request by its kind, never its message", async () => {

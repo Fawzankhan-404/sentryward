@@ -46,14 +46,14 @@ const callSite = finding({
   fingerprint: "c",
 });
 
-function run(findings: Finding[], respond: unknown, maxFindings = config.review.maxFindings) {
+function run(findings: Finding[], respond: unknown, maxFindings = config.review.maxFindings, settings = config) {
   const lensed = mergeAcrossLenses(findings);
   const model = fakeModel({ finding_duplicates: respond });
   const result = dedupeAcrossLenses({
     findings: lensed.findings,
     contributors: lensed.contributors,
     generate: model.generate,
-    config,
+    config: settings,
     concurrency: 2,
     maxFindings,
   });
@@ -218,6 +218,30 @@ describe("dedupeAcrossLenses", () => {
     const roomy = run([...top, ...pair], { groups: [[0, 1]] }, 3);
     expect((await roomy.result).merged).toBe(1);
     expect(roomy.requests).toHaveLength(1);
+  });
+
+  it("asks the verify model when verification runs, and the review model when it is off", async () => {
+    const verifyModel = "anthropic/claude-opus-5-5";
+    const on = resolveConfig({ global: { llm: { verifyModel } } }).config;
+    const off = resolveConfig({ global: { llm: { verifyModel }, review: { verify: "off" } } }).config;
+    const verifying = run([general, naming], { groups: [] }, on.review.maxFindings, on);
+    await verifying.result;
+    expect(verifying.requests[0]!.model).toBe(verifyModel);
+    const notVerifying = run([general, naming], { groups: [] }, off.review.maxFindings, off);
+    const deduped = await notVerifying.result;
+    expect(notVerifying.requests[0]!.model).toBe(off.llm.model);
+    // Filed with the verifier either way.
+    expect(deduped.usage.map((u) => u.purpose)).toEqual(["verify"]);
+  });
+
+  it("leaves a target free for the next group when nothing merged into it", async () => {
+    // Indices in compareFindings order: two general-pass reports, then a
+    // specialist's repeat of the first.
+    const sibling = finding({ startLine: 139, endLine: 139, title: "Outcome is lost", body: "plain", fingerprint: "g2" });
+    const repeat = finding({ reviewer: "naming", startLine: 141, endLine: 141, title: "Retention drops the scrub link", body: "plain", fingerprint: "n" });
+    const deduped = await run([general, sibling, repeat], { groups: [[0, 1], [0, 2]] }).result;
+    expect(deduped.merged).toBe(1);
+    expect(deduped.findings.map((f) => f.fingerprint).sort()).toEqual(["g", "g2"]);
   });
 
   it("keeps every finding and warns when the call fails", async () => {

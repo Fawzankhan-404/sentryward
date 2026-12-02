@@ -1687,10 +1687,11 @@ one kind of defect only:
   merged and counted as a duplicate. Reports worded too differently for that,
   from different passes, in one file, and within 10 lines of each other or
   naming the same identifier in backticks (other than the file itself), are
-  shown to the verify model, one call per group, and merged when it says they
-  describe one root cause. This check runs for custom reviewers as well as
-  deep review, and even when `review.verify` is off; its usage is filed under
-  verify. Groups ranked too far below `max_findings` to reach it are not
+  shown to a model, one call per group, and merged when it says they describe
+  one root cause. This check runs for custom reviewers as well as deep review,
+  and even when `review.verify` is off: it uses the verify model when
+  verification is on and the review model when it is off. Its usage and its
+  audit log entries are filed under verify. Groups ranked too far below `max_findings` to reach it are not
   checked, and a failed call keeps them all, with a warning. Reports from the
   same pass are never merged either way, a `testing`, `docs` or `style` report
   is never merged with a report of another category, the general pass keeps

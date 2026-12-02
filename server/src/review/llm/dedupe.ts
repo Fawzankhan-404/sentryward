@@ -14,10 +14,17 @@ export interface DuplicatesJudgement {
   warnings: string[];
 }
 
-// Runs on the verify model: it is the step that checks findings, and its usage
-// is filed under "verify" so the dashboard's cost split needs no new purpose.
-export async function judgeDuplicates(generate: Generate, findings: Finding[], config: Config): Promise<DuplicatesJudgement> {
-  const response = await generateWithFallback(generate, modelChain(config.llm, "verify"), {
+// Runs on the model chain `models` names (the caller picks the one the job
+// checked before it started). Its usage is filed under "verify" either way: it
+// is the step that checks findings, so the dashboard's cost split needs no new
+// purpose.
+export async function judgeDuplicates(
+  generate: Generate,
+  findings: Finding[],
+  config: Config,
+  models: "verify" | "review",
+): Promise<DuplicatesJudgement> {
+  const response = await generateWithFallback(generate, modelChain(config.llm, models), {
     system: DUPLICATES_SYSTEM_PROMPT,
     prompt: duplicatesUserPrompt(findings),
     schema: duplicatesOutputSchema,
@@ -25,7 +32,7 @@ export async function judgeDuplicates(generate: Generate, findings: Finding[], c
     repair: repairDuplicatesOutput,
     temperature: config.llm.temperature,
     maxOutputTokens: Math.min(config.llm.maxTokens, DUPLICATES_OUTPUT_TOKENS),
-    thinking: config.llm.verifyThinking ?? config.llm.thinking,
+    thinking: models === "verify" ? (config.llm.verifyThinking ?? config.llm.thinking) : config.llm.thinking,
   });
   return {
     groups: response.object.groups,

@@ -919,11 +919,12 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
 - A deep review no longer reports one problem once per specialist when the
   passes word it differently. Reports with matching titles now merge even when
   filed under different categories, and reports from different passes that sit
-  near each other in a file (or name the same identifier) go to the verify
-  model, one call per group, which merges those describing one root cause.
+  near each other in a file (or name the same identifier) go to a model, one
+  call per group, which merges those describing one root cause: the verify
+  model when verification is on, the review model when it is off.
   Reports from one pass are still never merged, the stronger report is kept,
-  and a failed check keeps them all with a warning. The call's usage is filed
-  under `verify`, and it runs for custom reviewers too and even when
+  and a failed check keeps them all with a warning. The call's usage and audit
+  log entries are filed under `verify`, and it runs for custom reviewers too and even when
   `review.verify` is off; groups ranked too far below `max_findings` to reach
   it are not checked. A missing-test, docs or style report is never merged
   with a report of another category. A merged report keeps its claim only if

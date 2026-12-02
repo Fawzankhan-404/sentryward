@@ -5,6 +5,7 @@ import { judgeDuplicates } from "../llm/dedupe.ts";
 import { errorMessage, failedUsage, spentBy, type Generate } from "../llm/providers.ts";
 import { mergeableCategories, mergeInto, sharedWithGeneral, type Contributors } from "./lensDedupe.ts";
 import { compareFindings } from "./validator.ts";
+import { verifies } from "./verify.ts";
 
 // How close (in lines) two reports from different passes must be before the
 // model is asked whether they are one problem. A flaw and the line it breaks
@@ -107,9 +108,11 @@ export function candidateGroups(findings: Finding[], passesOf: (finding: Finding
 // that describe one root cause. The same limits apply as for a title match:
 // two reports from one pass are never merged, the stronger report is kept,
 // and the general pass keeps its report on a tie. A failed call keeps its
-// group as reported. It runs whatever review.verify says: it uses the verify
-// model and files its usage under verify, but merging repeats is not
-// verification. A group with no member among the first 2 * maxFindings is
+// group as reported. It runs whatever review.verify says, as merging repeats
+// is not verification, and files its usage under verify. It calls the verify
+// model only when verification runs, and the review model otherwise: runJob
+// checks a verify model before the job only when that pass is on, so one left
+// set while it is off may no longer work. A group with no member among the first 2 * maxFindings is
 // skipped: a merge only removes a finding, so such a group could reach the
 // cap only after more than maxFindings merges above it, and checking it would
 // mostly pay for findings the cap drops anyway.
@@ -122,10 +125,11 @@ export async function dedupeAcrossLenses(input: DedupeInput): Promise<DedupeResu
   const result: DedupeResult = { findings, merged: 0, shared: sharedWithGeneral(findings, findings.map(passesOf)), usage: [], warnings: [] };
   if (!groups.length) return result;
 
+  const models = verifies(input.config) ? "verify" : "review";
   const failures: string[] = [];
   const answers = await mapLimit(groups, input.concurrency, async (group) => {
     try {
-      const judged = await judgeDuplicates(input.generate, group, input.config);
+      const judged = await judgeDuplicates(input.generate, group, input.config, models);
       result.usage.push(...judged.failedUsage, judged.usage);
       result.warnings.push(...judged.warnings);
       return judged.groups;
@@ -152,7 +156,9 @@ export async function dedupeAcrossLenses(input: DedupeInput): Promise<DedupeResu
       const general = answered.find((i) => passes[findings.indexOf(group[i]!)]!.has(undefined));
       const members = general === undefined ? answered : [general, ...answered.filter((i) => i !== general)];
       const target = findings.indexOf(group[members[0]!]!);
-      used.add(members[0]!);
+      // The target is used only once something merged into it: one that took
+      // nothing stays free for the model's next group.
+      let mergedAny = false;
       for (const i of members.slice(1)) {
         const index = findings.indexOf(group[i]!);
         // Checked again so that no model answer can merge what
@@ -166,8 +172,10 @@ export async function dedupeAcrossLenses(input: DedupeInput): Promise<DedupeResu
         mergeInto(kept, passes, target, kept[index]!, passes[index]!);
         removed.add(findings[index]!);
         used.add(i);
+        mergedAny = true;
         result.merged += 1;
       }
+      if (mergedAny) used.add(members[0]!);
     }
   });
 

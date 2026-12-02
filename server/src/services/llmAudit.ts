@@ -10,6 +10,9 @@ const PURPOSES: Record<string, string> = {
   code_review: "review",
   walkthrough: "walkthrough",
   verification: "verify",
+  // The duplicate check (review/validate/dedupeAcrossLenses.ts), filed with
+  // the verifier, as its usage is.
+  finding_duplicates: "verify",
   thread_answer: "reply",
   connection_test: "test",
   rule_suggestions: "rule_suggest",
