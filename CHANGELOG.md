@@ -783,11 +783,6 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   and highlights only what the change did: what it takes out is marked first,
   then what it adds.
 
-### Fixed
-
-- Verification retries once with the configured token ceiling when a provider
-  exhausts the short answer budget before returning a verdict ([#321](https://github.com/rdlugs/sentryward/issues/321)).
-
 ### Upgrade notes
 
 - The `sign_in_identities` migration makes `users.password_hash` nullable and
@@ -970,6 +965,9 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   (including the error the API returns), and the "last N days" periods on the
   home page, the reviews and findings stats, the false positive breakdown and
   the confidence calibration.
+- Verification retries once with the configured token ceiling when a provider
+  spends the short answer budget without returning a verdict, including after
+  the provider refuses thinking options ([#321](https://github.com/rdlugs/sentryward/issues/321)).
 
 ### Security
 

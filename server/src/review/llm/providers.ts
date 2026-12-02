@@ -384,42 +384,60 @@ export function createGenerate(
     if (planned.warning) warnings.push(planned.warning);
     let mode = planned.mode;
     if (mode !== "off") warnings.push(TEMPERATURE_WITH_THINKING);
-    let outcome;
-    try {
-      outcome = await attempt(mode);
-    } catch (err) {
-      const lengthRetry =
-        err instanceof ModelCallError &&
-        err.details.emptyText &&
-        err.details.finishReason === "length" &&
-        request.maxOutputTokensOnLength !== undefined &&
-        request.maxOutputTokensOnLength > request.maxOutputTokens &&
-        !request.abortSignal?.aborted;
-      if (lengthRetry) {
+    // A reply that spent the whole answer cap before writing anything (a model
+    // reasoning behind a proxy that does not surface it) gets one more try at
+    // the caller's ceiling. Both the first attempt and the one without thinking
+    // options go through here, so either can recover.
+    let lengthRetried = false;
+    const attemptWithLengthRetry = async (attemptMode: ThinkingMode) => {
+      try {
+        return await attempt(attemptMode);
+      } catch (err) {
+        const ceiling = request.maxOutputTokensOnLength;
+        if (
+          !(err instanceof ModelCallError) ||
+          !err.details.emptyText ||
+          err.details.finishReason !== "length" ||
+          ceiling === undefined ||
+          ceiling <= request.maxOutputTokens ||
+          request.abortSignal?.aborted
+        ) {
+          throw err;
+        }
+        lengthRetried = true;
+        // `lenient` already put the earlier attempts first, so only the last
+        // entry is this one.
         failedAttempts.push(...err.spent.slice(-1));
         try {
-          outcome = await attempt(mode, request.maxOutputTokensOnLength);
+          return await attempt(attemptMode, ceiling);
         } catch (retryError) {
           if (retryError instanceof ModelCallError) {
             throw new ModelCallError(retryError.message, [...failedAttempts, ...retryError.spent.slice(-1)], retryError.details);
           }
           throw retryError;
         }
-      } else {
-        // Proxies change without notice and native APIs retire options, so a
-        // refusal of what we added is retried once without it and remembered.
-        if (mode !== "options" || request.abortSignal?.aborted || !rejectsParams(err, THINKING_PARAMS)) throw err;
-        failedAttempts.push(spent(undefined));
-        options.ledger?.observe({
-          model: request.model,
-          capabilities: { thinking: "none" },
-          source: "runtime",
-          detail: `Rejected thinking options: ${excerpt(errorMessage(err), 200)}`,
-        });
-        warnings.push(thinkingUnavailable(request.model));
-        mode = "off";
-        outcome = await attempt(mode);
       }
+    };
+
+    let outcome;
+    try {
+      outcome = await attemptWithLengthRetry(mode);
+    } catch (err) {
+      // Proxies change without notice and native APIs retire options, so a
+      // refusal of what we added is retried once without it and remembered.
+      // Once the length retry ran, the options had been accepted, so a 400 on
+      // that larger call is about its size, not about thinking.
+      if (lengthRetried || mode !== "options" || request.abortSignal?.aborted || !rejectsParams(err, THINKING_PARAMS)) throw err;
+      failedAttempts.push(spent(undefined));
+      options.ledger?.observe({
+        model: request.model,
+        capabilities: { thinking: "none" },
+        source: "runtime",
+        detail: `Rejected thinking options: ${excerpt(errorMessage(err), 200)}`,
+      });
+      warnings.push(thinkingUnavailable(request.model));
+      mode = "off";
+      outcome = await attemptWithLengthRetry(mode);
     }
     if (mode === "options") {
       if (outcome.reasoned) {

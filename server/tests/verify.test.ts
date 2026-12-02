@@ -4,6 +4,7 @@ import type { Config, ConfigOverride } from "../src/review/config/schema.ts";
 import { estimateTokens } from "../src/review/context/budget.ts";
 import type { ContextSource } from "../src/review/context/gather.ts";
 import { repairVerificationOutput, verificationOutputSchema } from "../src/review/llm/schemas.ts";
+import { VERIFY_OUTPUT_TOKENS } from "../src/review/llm/verify.ts";
 import type { ModelFinding } from "../src/review/llm/schemas.ts";
 import { fingerprint } from "../src/review/core/fingerprint.ts";
 import { runReview } from "../src/review/pipeline.ts";
@@ -35,6 +36,16 @@ describe("verifying findings", () => {
     expect(result.validation).toEqual({ dropped: {}, demoted: 0, noopSuggestions: 0 });
     expect(result.usage.map((u) => u.purpose)).toEqual(["review", "verify"]);
     expect(result.warnings).toEqual([]);
+  });
+
+  it("asks for a short answer, with the configured ceiling for one retry at the cap", async () => {
+    const { verifications } = await review([BLOCKER], { verdict: "confirmed", reason: "a comes from the CLI." });
+    const { maxTokens } = config().llm;
+
+    expect(verifications[0]).toMatchObject({
+      maxOutputTokens: Math.min(maxTokens, VERIFY_OUTPUT_TOKENS),
+      maxOutputTokensOnLength: maxTokens,
+    });
   });
 
   it("drops a refuted blocker, counts it and names it in the stats line", async () => {
