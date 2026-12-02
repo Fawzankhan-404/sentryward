@@ -1101,11 +1101,15 @@ describe("runJob when the change closes", () => {
 
   it("hands model calls a signal the watch fires on close", async () => {
     const job = await claimedJob();
-    const { runDeps, model } = deps({}, answers, undefined, { states: ["open", "closed"] });
+    // Open until a model call starts: closing on a timer instead races the
+    // setup before the first call, which a slow runner can lose.
+    const states: ("open" | "closed")[] = ["open"];
+    const { runDeps, model } = deps({}, answers, undefined, { states });
     runDeps.closeCheckIntervalMs = 5;
     const signals: (AbortSignal | undefined)[] = [];
     runDeps.generateFor = () => async (request) => {
       signals.push(request.abortSignal);
+      states[0] = "closed";
       // Slower than the watch, so the close lands mid-call.
       await new Promise((resolve) => setTimeout(resolve, 50));
       return model.generate(request);
