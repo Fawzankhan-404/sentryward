@@ -3,7 +3,7 @@ import type { ChangeSet, LlmUsage, RejectedFinding } from "../core/models.ts";
 import type { Chunk } from "../context/chunk.ts";
 import type { AgentFile } from "../context/agentFiles.ts";
 import type { Lens } from "./lenses.ts";
-import { reviewSystemPrompt, reviewUserPrompt, type ManifestEntry } from "./prompt.ts";
+import { reviewLensPrompt, reviewSystemPrompt, reviewUserPrompt, type ManifestEntry } from "./prompt.ts";
 import { callUsage, failedUsage, type Generate, generateWithFallback, modelChain } from "./providers.ts";
 import { repairReviewOutput, reviewOutputSchemaFor, type ModelFinding } from "./schemas.ts";
 
@@ -27,10 +27,15 @@ export async function reviewChunk(
   focus?: string,
   lens?: Lens,
   agentFiles?: AgentFile[],
+  // Whether other lenses will send this chunk too, so its prefix is worth
+  // marking for the cache.
+  cachePrefix = false,
 ): Promise<ChunkReview> {
   const response = await generateWithFallback(generate, modelChain(config.llm, "review"), {
-    system: reviewSystemPrompt(config, lens),
+    system: reviewSystemPrompt(config),
     prompt: reviewUserPrompt(changeSet, chunk, totalChunks, config, rejected, manifest, focus, agentFiles),
+    promptSuffix: reviewLensPrompt(config, lens),
+    cachePrefix,
     schema: reviewOutputSchemaFor(config),
     schemaName: "code_review",
     repair: repairReviewOutput,

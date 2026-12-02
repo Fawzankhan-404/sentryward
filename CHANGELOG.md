@@ -803,6 +803,24 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
 
 ### Changed
 
+- Review passes over the same chunk now share a cacheable prompt prefix
+  (#320). The system prompt is the same for every lens, and the lens-specific
+  part (a specialist's focus, a custom reviewer's instructions, or the team
+  rules for the general pass) is sent last in the user message, after the diff
+  and context. Each chunk's general pass runs first and its other lenses start
+  once it has finished, so they read the prefix from the provider's prompt
+  cache instead of all missing it together; general passes of every chunk are
+  still queued ahead of any specialist. On native Anthropic connections the
+  shared prefix is marked for caching when more than one lens reviews the
+  chunk. Chunk sizing is unchanged. A deep review of a single-chunk change may
+  take about one model call longer, since its general pass no longer runs
+  alongside the specialists. Only native Anthropic connections receive the
+  lens part as a separate message part; every other provider still gets the
+  user message as one string. The lens part is wrapped in
+  `<pass_instructions>` tags that the system prompt names as the team's, and
+  the same tag is broken wherever it appears in the change's title,
+  description, diff, context or tool results, so a change cannot imitate it.
+
 - Replies on Sentryward's GitHub inline threads (questions and
   `/sentryward ignore`) now require push access by the commenter's
   repository role (admin, maintain or write) instead of their author

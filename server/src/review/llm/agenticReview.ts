@@ -6,7 +6,7 @@ import type { AgentFile } from "../context/agentFiles.ts";
 import type { ContextSource } from "../context/gather.ts";
 import { ToolsUnsupportedError, agenticSystemPrompt, type AgenticResponse, type GenerateAgentic } from "./agentic.ts";
 import type { Lens } from "./lenses.ts";
-import { reviewSystemPrompt, reviewUserPrompt, type ManifestEntry } from "./prompt.ts";
+import { reviewLensPrompt, reviewSystemPrompt, reviewUserPrompt, type ManifestEntry } from "./prompt.ts";
 import {
   callUsage,
   errorMessage,
@@ -46,7 +46,7 @@ export async function reviewChunkAgentic(
   const errors: unknown[] = [];
   const failedAttempts: SpentTokens[] = [];
   const schema = reviewOutputSchemaFor(config);
-  const system = agenticSystemPrompt(reviewSystemPrompt(config, lens), schema, "code_review");
+  const system = agenticSystemPrompt(reviewSystemPrompt(config), schema, "code_review");
   for (const model of models) {
     // Each model starts its own budget; the searches stay shared.
     const { tools, reads } = agentTools({ ...context, maxToolTokens: config.review.agent.maxToolTokens });
@@ -56,6 +56,7 @@ export async function reviewChunkAgentic(
         model,
         system,
         prompt: reviewUserPrompt(changeSet, chunk, totalChunks, config, rejected, manifest, focus, agentFiles),
+        promptSuffix: reviewLensPrompt(config, lens),
         schema,
         schemaName: "code_review",
         repair: repairReviewOutput,

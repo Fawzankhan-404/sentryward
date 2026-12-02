@@ -3,6 +3,7 @@ import type { z } from "zod";
 import { effectiveCapabilities } from "./capabilities.ts";
 import { excerpt, formatInstruction, parseLenient } from "./format.ts";
 import {
+  CACHED,
   TEMPERATURE_WITH_THINKING,
   THINKING_PARAMS,
   TOOLS_UNSUPPORTED,
@@ -17,6 +18,7 @@ import {
   thinkingMode,
   thinkingSettings,
   thinkingUnavailable,
+  userMessage,
   type ApiKeys,
   type Endpoint,
   type GenerateOptions,
@@ -63,8 +65,6 @@ export function toolsUnsupportedWarning(model: string): string {
   return `${model} cannot call tools on this connection, so its passes used static context`;
 }
 
-const CACHED = { anthropic: { cacheControl: { type: "ephemeral" } } } as const;
-
 export function createGenerateAgentic(
   keys: ApiKeys,
   endpoint?: Endpoint,
@@ -99,9 +99,15 @@ export function createGenerateAgentic(
         model: resolved.model,
         // Every step re-sends the conversation, so the fixed head of it (the
         // instructions and the diff) is marked for Anthropic's prompt cache.
-        // Other providers ignore the marker or cache on their own.
+        // Other providers ignore the marker or cache on their own, so only
+        // Anthropic gets the user message in parts; the rest get one string.
+        // The prompt ends a breakpoint of its own, before the lens's suffix,
+        // so the other lenses over this chunk read it too (system, prompt and
+        // suffix use three of Anthropic's four breakpoints).
         system: { role: "system", content: request.system, providerOptions: CACHED },
-        messages: [{ role: "user", content: [{ type: "text", text: request.prompt, providerOptions: CACHED }] }],
+        messages: [
+          userMessage(request.prompt, request.promptSuffix, provider === "anthropic" ? { prompt: true, suffix: true } : undefined),
+        ],
         tools,
         ...settings,
         stopWhen: [stepCountIs(request.maxSteps), hasToolCall(REPORT_TOOL)],

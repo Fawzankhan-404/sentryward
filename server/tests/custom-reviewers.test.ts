@@ -11,7 +11,7 @@ import {
 } from "../src/review/config/schema.ts";
 import type { Finding } from "../src/review/core/models.ts";
 import { lensesFor } from "../src/review/llm/lenses.ts";
-import { reviewSystemPrompt } from "../src/review/llm/prompt.ts";
+import { reviewLensPrompt } from "../src/review/llm/prompt.ts";
 import type { GenerateRequest } from "../src/review/llm/providers.ts";
 import { ModelCallError } from "../src/review/llm/providers.ts";
 import { runReview } from "../src/review/pipeline.ts";
@@ -37,7 +37,7 @@ const withReviewers = (reviewers: CustomReviewer[], override: ConfigOverride = {
 
 // The custom reviewer a review request was made for, read off its system prompt.
 function reviewerOf(request: GenerateRequest<unknown>): string | undefined {
-  return /Team-defined reviewer "([^"]+)"/.exec(request.system ?? "")?.[1];
+  return /Team-defined reviewer "([^"]+)"/.exec(request.promptSuffix ?? "")?.[1];
 }
 
 function finding(overrides: Partial<Finding> = {}): Finding {
@@ -123,11 +123,11 @@ describe("custom reviewer prompts", () => {
   it("give the reviewer its instructions and name instead of the team rules", () => {
     const cfg = withReviewers([reviewer()], { rules: [{ id: "no-console", description: "Do not log with console.", severity: "minor" }] });
     const [general, custom] = lensesFor(cfg);
-    const prompt = reviewSystemPrompt(cfg, custom);
+    const prompt = reviewLensPrompt(cfg, custom);
     expect(prompt).toContain('Team-defined reviewer "API contracts"');
     expect(prompt).toContain("Response shapes that change without a version bump.");
     expect(prompt).not.toContain("no-console");
-    expect(reviewSystemPrompt(cfg, general)).toContain("no-console");
+    expect(reviewLensPrompt(cfg, general)).toContain("no-console");
   });
 });
 

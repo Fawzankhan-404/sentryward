@@ -1,7 +1,7 @@
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createOpenAI } from "@ai-sdk/openai";
-import { APICallError, generateText, NoObjectGeneratedError, Output, streamText, type LanguageModel } from "ai";
+import { APICallError, generateText, NoObjectGeneratedError, Output, streamText, type LanguageModel, type ModelMessage } from "ai";
 import type { z } from "zod";
 import type { Config } from "../config/schema.ts";
 import type { LlmUsage } from "../core/models.ts";
@@ -111,6 +111,14 @@ export interface GenerateRequest<T> {
   model: string;
   system: string;
   prompt: string;
+  // Sent after `prompt`, for what differs between calls that otherwise share
+  // system and prompt (a review lens), so they share a prefix.
+  promptSuffix?: string;
+  // Marks system and prompt for Anthropic's prompt cache. Only worth it when
+  // another call will reuse that prefix: a cache write costs more than a plain
+  // read of the same tokens. Only native Anthropic reads the marker, so only
+  // there is the suffix sent as a part of its own.
+  cachePrefix?: boolean;
   schema: z.ZodType<T>;
   schemaName: string;
   temperature: number;
@@ -302,6 +310,29 @@ export async function completeCall(native: boolean, call: Parameters<typeof gene
   };
 }
 
+export const CACHED = { anthropic: { cacheControl: { type: "ephemeral" } } } as const;
+
+// The user message of a call: the prompt, then the suffix. With `marks` (only
+// for Anthropic, the one provider that reads them) the suffix is a part of its
+// own, so a cache marker can end the shared prefix before it. Without them it
+// is one string: a provider that caches prefixes on its own matches it just as
+// well, and some OpenAI-compatible gateways reject or mangle array content.
+// The separator opens the suffix rather than closing the prompt, so a pass
+// with no suffix sends the same prompt bytes as one with a suffix.
+export function userMessage(
+  prompt: string,
+  suffix: string | undefined,
+  marks?: { prompt: boolean; suffix?: boolean },
+): ModelMessage {
+  const tail = suffix?.trim() ? `\n\n${suffix}` : "";
+  if (!marks) return { role: "user", content: `${prompt}${tail}` };
+  const part = (text: string, mark?: boolean) => ({ type: "text" as const, text, ...(mark ? { providerOptions: CACHED } : {}) });
+  return {
+    role: "user",
+    content: [part(prompt, marks.prompt), ...(tail ? [part(tail, marks.suffix)] : [])],
+  };
+}
+
 export function createGenerate(
   keys: ApiKeys,
   endpoint?: Endpoint,
@@ -335,8 +366,18 @@ export function createGenerate(
         model,
         // The format goes in the prompt even when the provider enforces it, so a
         // reply that slips past enforcement is still likely to parse.
-        system: `${request.system}\n\n${formatInstruction(request.schema, request.schemaName)}`,
-        prompt: request.prompt,
+        system: {
+          role: "system" as const,
+          content: `${request.system}\n\n${formatInstruction(request.schema, request.schemaName)}`,
+          ...(request.cachePrefix ? { providerOptions: CACHED } : {}),
+        },
+        messages: [
+          userMessage(
+            request.prompt,
+            request.promptSuffix,
+            provider === "anthropic" && request.cachePrefix ? { prompt: true } : undefined,
+          ),
+        ],
         ...thinkingSettings(provider, request.thinking, mode, { ...request, maxOutputTokens: answerTokens }),
         abortSignal: request.abortSignal,
       };

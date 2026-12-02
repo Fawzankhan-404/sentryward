@@ -3,6 +3,7 @@ import { z } from "zod";
 import { estimateTokens } from "../context/budget.ts";
 import { MAX_CONTEXT_FILE_CHARS, fileLines, mergeRanges, renderContext, type LineRange } from "../context/fileContext.ts";
 import type { ContextSource, DirListing } from "../context/gather.ts";
+import { neutralizePassTags } from "../llm/prompt.ts";
 
 // The tools an agentic pass may call to read more of the repository than its
 // gathered context shows.
@@ -68,8 +69,10 @@ export interface ReadRecord {
   range: LineRange;
 }
 
+// A tool result lands after the pass's own instructions, so it must not be
+// able to open a <pass_instructions> tag of its own either.
 export function untrusted(text: string): string {
-  return `<untrusted>\n${text}\n</untrusted>`;
+  return `<untrusted>\n${neutralizePassTags(text)}\n</untrusted>`;
 }
 
 // Relative, inside the repository, and nothing a filesystem would treat
