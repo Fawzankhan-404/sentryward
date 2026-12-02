@@ -29,28 +29,62 @@ const chatCompletionChunk = (extra: Record<string, unknown>) =>
     ...extra,
   });
 
-const sse = (content: string) =>
+const sse = (content: string, finishReason = "stop", completionTokens = 3) =>
   [
     `data: ${chatCompletionChunk({
       choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }],
     })}`,
-    `data: ${chatCompletionChunk({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}`,
+    `data: ${chatCompletionChunk({ choices: [{ index: 0, delta: {}, finish_reason: finishReason }] })}`,
     `data: ${chatCompletionChunk({
       choices: [],
-      usage: { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 },
+      usage: { prompt_tokens: 12, completion_tokens: completionTokens, total_tokens: 12 + completionTokens },
     })}`,
     "data: [DONE]",
     "",
   ].join("\n\n");
 
-const streamRoute = (url: RegExp, content: string) => ({
+const streamRoute = (url: RegExp, content: string, finishReason = "stop", completionTokens = 3) => ({
   method: "POST",
   url,
-  body: sse(content),
+  body: sse(content, finishReason, completionTokens),
   headers: { "content-type": "text/event-stream" },
 });
 
 describe("createGenerate with an endpoint", () => {
+  it("retries an empty length-limited verification reply once at the configured ceiling", async () => {
+    const { fetch, calls } = fetchStub([
+      { ...streamRoute(/^http:\/\/router\.test\/v1\/chat\/completions$/, "", "length", 1000), times: 1 },
+      streamRoute(/^http:\/\/router\.test\/v1\/chat\/completions$/, '{"ok":true}', "stop", 4),
+    ]);
+    vi.stubGlobal("fetch", fetch);
+
+    const generate = createGenerate({}, { baseUrl: "http://router.test/v1" });
+    const response = await generate({
+      ...request("openai/cx/gpt-5.6-sol(medium)"),
+      maxOutputTokens: 1000,
+      maxOutputTokensOnLength: 8000,
+    });
+
+    expect(response.object).toEqual({ ok: true });
+    expect(calls).toHaveLength(2);
+    expect(JSON.parse(calls[0]!.body!).max_tokens).toBe(1000);
+    expect(JSON.parse(calls[1]!.body!).max_tokens).toBe(8000);
+    expect(response.failedAttempts).toHaveLength(1);
+    expect(response.failedAttempts?.[0]?.outputTokens).toBe(1000);
+  });
+
+  it("does not retry an empty stop reply or exceed the configured ceiling", async () => {
+    const { fetch } = fetchStub([
+      streamRoute(/^http:\/\/router\.test\/v1\/chat\/completions$/, "", "stop", 0),
+    ]);
+    vi.stubGlobal("fetch", fetch);
+
+    const generate = createGenerate({}, { baseUrl: "http://router.test/v1" });
+    await expect(
+      generate({ ...request("openai/cx/gpt-5.6-sol(medium)"), maxOutputTokensOnLength: 8000 }),
+    ).rejects.toThrow("No object generated");
+  });
+
   it("sends OpenAI models to its chat completions with the chosen key and the router id", async () => {
     const { fetch, calls } = fetchStub([
       streamRoute(/^http:\/\/router\.test\/v1\/chat\/completions$/, '{"ok":true}'),

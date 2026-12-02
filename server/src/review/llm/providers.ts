@@ -116,6 +116,9 @@ export interface GenerateRequest<T> {
   temperature: number;
   // The answer's own room; thinking adds its budget on top.
   maxOutputTokens: number;
+  // A single bounded retry for a provider that stopped at the answer cap
+  // before returning the requested object (used by verification only).
+  maxOutputTokensOnLength?: number;
   // Absent or "off" means no thinking.
   thinking?: ThinkingLevel;
   // Fixes predictable model mistakes in a reply the provider did not enforce
@@ -175,6 +178,7 @@ export class ModelCallError extends Error {
   constructor(
     message: string,
     readonly spent: SpentTokens[],
+    readonly details: { finishReason?: string; emptyText?: boolean } = {},
   ) {
     super(message);
     this.name = "ModelCallError";
@@ -313,7 +317,7 @@ export function createGenerate(
     const spent = (usage: ModelUsage) => spentTokens(request.model, usage, started);
     // The reply was billed even when it cannot be used, so the error carries
     // its tokens, and those of any refused attempt before it.
-    const lenient = (text: string | undefined, usage: ModelUsage) => {
+    const lenient = (text: string | undefined, usage: ModelUsage, finishReason?: string) => {
       try {
         return parseLenient(text ?? "", request.schema, request.repair);
       } catch (err) {
@@ -321,19 +325,19 @@ export function createGenerate(
         throw new ModelCallError(`No object generated: ${reason}. Reply: ${excerpt(text)}`, [
           ...failedAttempts,
           spent(usage),
-        ]);
+        ], { finishReason, emptyText: !(text ?? "").trim() });
       }
     };
 
     // `reasoned` is undefined when the reply cannot tell either way.
-    const attempt = async (mode: ThinkingMode): Promise<{ object: T; usage: ModelUsage; reasoned?: boolean }> => {
+    const attempt = async (mode: ThinkingMode, answerTokens = request.maxOutputTokens): Promise<{ object: T; usage: ModelUsage; reasoned?: boolean }> => {
       const call = {
         model,
         // The format goes in the prompt even when the provider enforces it, so a
         // reply that slips past enforcement is still likely to parse.
         system: `${request.system}\n\n${formatInstruction(request.schema, request.schemaName)}`,
         prompt: request.prompt,
-        ...thinkingSettings(provider, request.thinking, mode, request),
+        ...thinkingSettings(provider, request.thinking, mode, { ...request, maxOutputTokens: answerTokens }),
         abortSignal: request.abortSignal,
       };
       if (!native) {
@@ -347,13 +351,13 @@ export function createGenerate(
           if (part.type === "error") throw part.error;
         }
         const usage = await result.usage;
-        return { object: lenient(await result.text, usage), usage, reasoned: reasoned(usage, await result.reasoningText) };
+        return { object: lenient(await result.text, usage, await result.finishReason), usage, reasoned: reasoned(usage, await result.reasoningText) };
       }
       // Anthropic enforces a schema by forcing a tool call, which its API
       // refuses alongside thinking, so the prompt carries the format alone.
       if (provider === "anthropic" && mode === "options") {
         const result = await generateText(call);
-        return { object: lenient(result.text, result.usage), usage: result.usage, reasoned: reasoned(result.usage, result.reasoningText) };
+        return { object: lenient(result.text, result.usage, result.finishReason), usage: result.usage, reasoned: reasoned(result.usage, result.reasoningText) };
       }
       try {
         const result = await generateText({
@@ -367,7 +371,7 @@ export function createGenerate(
         // thinking; their absence proves nothing.
         if (NoObjectGeneratedError.isInstance(err)) {
           return {
-            object: lenient(err.text, err.usage),
+            object: lenient(err.text, err.usage, err.finishReason),
             usage: err.usage,
             reasoned: reasoned(err.usage, undefined) || undefined,
           };
@@ -384,19 +388,38 @@ export function createGenerate(
     try {
       outcome = await attempt(mode);
     } catch (err) {
-      // Proxies change without notice and native APIs retire options, so a
-      // refusal of what we added is retried once without it and remembered.
-      if (mode !== "options" || request.abortSignal?.aborted || !rejectsParams(err, THINKING_PARAMS)) throw err;
-      failedAttempts.push(spent(undefined));
-      options.ledger?.observe({
-        model: request.model,
-        capabilities: { thinking: "none" },
-        source: "runtime",
-        detail: `Rejected thinking options: ${excerpt(errorMessage(err), 200)}`,
-      });
-      warnings.push(thinkingUnavailable(request.model));
-      mode = "off";
-      outcome = await attempt(mode);
+      const lengthRetry =
+        err instanceof ModelCallError &&
+        err.details.emptyText &&
+        err.details.finishReason === "length" &&
+        request.maxOutputTokensOnLength !== undefined &&
+        request.maxOutputTokensOnLength > request.maxOutputTokens &&
+        !request.abortSignal?.aborted;
+      if (lengthRetry) {
+        failedAttempts.push(...err.spent.slice(-1));
+        try {
+          outcome = await attempt(mode, request.maxOutputTokensOnLength);
+        } catch (retryError) {
+          if (retryError instanceof ModelCallError) {
+            throw new ModelCallError(retryError.message, [...failedAttempts, ...retryError.spent.slice(-1)], retryError.details);
+          }
+          throw retryError;
+        }
+      } else {
+        // Proxies change without notice and native APIs retire options, so a
+        // refusal of what we added is retried once without it and remembered.
+        if (mode !== "options" || request.abortSignal?.aborted || !rejectsParams(err, THINKING_PARAMS)) throw err;
+        failedAttempts.push(spent(undefined));
+        options.ledger?.observe({
+          model: request.model,
+          capabilities: { thinking: "none" },
+          source: "runtime",
+          detail: `Rejected thinking options: ${excerpt(errorMessage(err), 200)}`,
+        });
+        warnings.push(thinkingUnavailable(request.model));
+        mode = "off";
+        outcome = await attempt(mode);
+      }
     }
     if (mode === "options") {
       if (outcome.reasoned) {

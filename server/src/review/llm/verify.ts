@@ -29,6 +29,7 @@ export async function verifyFinding(
     repair: repairVerificationOutput,
     temperature: config.llm.temperature,
     maxOutputTokens: Math.min(config.llm.maxTokens, VERIFY_OUTPUT_TOKENS),
+    maxOutputTokensOnLength: config.llm.maxTokens,
     thinking: config.llm.verifyThinking ?? config.llm.thinking,
   });
   return {
