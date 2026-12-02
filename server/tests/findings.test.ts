@@ -167,6 +167,18 @@ describe("syncFindings", () => {
     expect((await byTitle(target.title)).state).toBe("ignored");
   });
 
+  it("stores the fingerprints merged into a finding, and keeps them when a later run merges less", async () => {
+    const [target, ...rest] = base.findings;
+    await sync({ ...base, findings: [{ ...target!, mergedFingerprints: ["b", "a"] }, ...rest] });
+    expect((await byTitle(target!.title)).mergedFingerprints).toEqual(["a", "b"]);
+    await prisma.finding.updateMany({ where: { fingerprint: target!.fingerprint }, data: { state: "ignored" } });
+    // A dismissal must keep suppressing every twin, whatever later runs merge.
+    await sync({ ...base, findings: [{ ...target!, mergedFingerprints: ["c"] }, ...rest] });
+    await sync(base);
+    expect((await byTitle(target!.title)).mergedFingerprints).toEqual(["a", "b", "c"]);
+    expect((await byTitle(rest[0]!.title)).mergedFingerprints).toEqual([]);
+  });
+
   it("ignores a failed run", async () => {
     await sync({ ...base, status: "failed" });
     expect(await rows()).toHaveLength(0);
@@ -199,6 +211,15 @@ describe("findingTransitions", () => {
       resolved: ["ffffffffffffffff", "eeeeeeeeeeeeeeee"],
       reopened: [back!.fingerprint],
     });
+  });
+
+  it("leaves a finding this run folded into another open, and a resolved one resolved", () => {
+    const [kept] = base.findings;
+    const file = kept!.file;
+    const merged = { ...base, findings: [{ ...kept!, mergedFingerprints: ["ffffffffffffffff", "eeeeeeeeeeeeeeee"] }, ...base.findings.slice(1)] };
+    const existing = [row("ffffffffffffffff", "open", file), row("eeeeeeeeeeeeeeee", "resolved", file)];
+    expect(findingTransitions(existing, merged)).toEqual({ resolved: [], reopened: [] });
+    expect(findingLifecycle(existing, merged)!.gone).toEqual([]);
   });
 
   it("says nothing about a file the run skipped, or for a failed run", () => {

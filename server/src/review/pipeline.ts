@@ -31,6 +31,7 @@ import { reviewChunkAgentic } from "./llm/agenticReview.ts";
 import { errorMessage, failedUsage, spentBy, type Generate } from "./llm/providers.ts";
 import { reviewChunk, type ChunkReview } from "./llm/review.ts";
 import { deepDecision, lensCovers, lensesFor, type Lens } from "./llm/lenses.ts";
+import { dedupeAcrossLenses } from "./validate/dedupeAcrossLenses.ts";
 import { mergeAcrossLenses } from "./validate/lensDedupe.ts";
 import { generateWalkthrough, type WalkthroughIssues } from "./llm/walkthrough.ts";
 import { capFindings, capPerReviewer, compareFindings, noopKey, validateFindings, validateToolFindings, type DropReason, type TaggedFinding } from "./validate/validator.ts";
@@ -465,11 +466,14 @@ export async function runReview(input: RunReviewInput, deps: ReviewDeps): Promis
   // (tests, an eval case without an after/ tree) there is nothing to check.
   // A failed check keeps every finding, as a failed lookup within it does.
   // Specialists may describe a problem the general pass also found in other
-  // words; exact repeats were already merged by fingerprint.
-  const lensed = mergeAcrossLenses(validation.findings);
+  // words; exact repeats were already merged by fingerprint. Rewordings whose
+  // titles still match are merged here, without a model call.
+  const lensed = mergeAcrossLenses(validation.findings, config, validation.passes);
   if (lensed.merged > 0) validation.dropped.duplicate = (validation.dropped.duplicate ?? 0) + lensed.merged;
   let claims: { findings: Finding[]; dropped: Partial<Record<DropReason, number>> } = { findings: lensed.findings, dropped: {} };
   const checking = config.review.checkClaims && deps.context !== undefined;
+  // The duplicate check below reports no stage of its own: the worker's step
+  // list (checksFindings) must match what is reported here.
   if (checking || verifies(config)) report({ stage: "verifying" });
   if (checking) {
     try {
@@ -478,7 +482,21 @@ export async function runReview(input: RunReviewInput, deps: ReviewDeps): Promis
       warnings.push(`Claim checks failed, the findings were kept: ${errorMessage(err)}`);
     }
   }
-  const perReviewer = capPerReviewer(claims.findings, config, lensed.shared);
+  // The rewordings titles cannot match go to the model: after the claim
+  // checks, so a contradicted finding costs no call, and before the caps and
+  // the verifier, so a repeat takes no slot and is not verified twice.
+  const deduped = await dedupeAcrossLenses({
+    findings: claims.findings,
+    contributors: lensed.contributors,
+    generate: deps.generate,
+    config,
+    concurrency: deps.concurrency ?? 3,
+    maxFindings: config.review.maxFindings,
+  });
+  if (deduped.merged > 0) validation.dropped.duplicate = (validation.dropped.duplicate ?? 0) + deduped.merged;
+  usage.push(...deduped.usage);
+  warnings.push(...deduped.warnings);
+  const perReviewer = capPerReviewer(deduped.findings, config, deduped.contributors);
   const limited = capFindings(perReviewer.findings, config.review.maxFindings);
   const cappedCount = perReviewer.overLimit + limited.overLimit;
   if (cappedCount > 0) validation.dropped.over_limit = cappedCount;

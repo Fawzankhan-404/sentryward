@@ -916,6 +916,47 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
 
 ### Fixed
 
+- A deep review no longer reports one problem once per specialist when the
+  passes word it differently. Reports with matching titles in one category
+  now merge, and reports from different passes that sit
+  near each other in a file (or name the same identifier) go to a model, one
+  call per group, which merges those describing one root cause: the verify
+  model when verification is on, the review model when it is off.
+  Reports from one pass are still never merged, the stronger report is kept,
+  and a failed check keeps them all with a warning. The call's usage and audit
+  log entries are filed under `verify`, and it runs for custom reviewers too
+  and even when `review.verify` is off; unless a custom reviewer sets its own
+  `max_findings`, groups ranked too far below `max_findings` to reach it are
+  not checked. A merged report keeps the general pass's fingerprint (or the
+  lower of the two), so a rerun does not post it again, and a pass already
+  behind a finding never has a second report merged into it. It keeps that
+  fingerprint when the verifier marks it uncertain too. The fingerprints merged
+  into a finding are stored with it (`findings.merged_fingerprints`), so
+  dismissing a merged finding also keeps every report merged into it from being
+  posted again on that change. The first review after upgrading may resolve
+  and repost a finding that an earlier run merged by title, once, as it now
+  keeps a different fingerprint. A missing-test, docs, style or
+  maintainability report is never merged with a report of another category. A merged report keeps its claim only if
+  both reports made one, so a refuted claim no longer drops a problem its twin
+  reported without one, and it keeps the team rule either report was filed
+  under, so the rule's severity floor and label survive the merge. When both
+  were filed under different rules, the one with the lower severity floor is
+  kept, so a dashboard rule is not lost to a repository file's. Two findings
+  that verification demotes onto one fingerprint keep the reports merged into
+  either, so dismissing the result still covers them all. Dismissing a merged
+  finding no longer resolves a report merged into it that a later run kept as
+  an open finding of its own. Reports in different defect categories are
+  merged only by the model check, never by matching titles alone, as two
+  different defects on the same lines can share most of their words. A
+  finding a later run merges into another stays open instead of being
+  resolved as fixed. A merged finding counts against the limit of any custom
+  reviewer behind it that has room, so a merge between two reviewers is no
+  longer dropped while one of them could have published it. A merged
+  finding's fingerprint follows the kind it shows, and dismissing it also
+  covers a merged-in report that later comes back demoted. A merge that lands
+  on the fingerprint of another finding folds the two into one, so a review
+  never reports two findings under one fingerprint (which failed the findings
+  sync for that run when verification was off).
 - An invalid **Max inline comments** value marks the Display tab with an error,
   as other fields do, instead of disabling save with no tab showing why.
 - Saving the global config or a repository's settings from a page loaded

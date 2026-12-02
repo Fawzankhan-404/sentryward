@@ -1684,7 +1684,28 @@ one kind of defect only:
 - When a specialist reports a problem the general pass also found in other
   words (same file, category and overlapping lines, with titles sharing at
   least half their words), the two are merged and counted as a duplicate.
-  Reports from the same pass are never merged this way.
+  Reports worded too differently for that, or filed under different defect
+  categories, from different passes, in one file, and within 10 lines of each
+  other or naming the same identifier in backticks (other than the file
+  itself), are shown to a model, one call per group, and merged when it says they describe
+  one root cause. This check runs for custom reviewers as well as deep review,
+  and even when `review.verify` is off: it uses the verify model when
+  verification is on and the review model when it is off. Its usage and its
+  audit log entries are filed under verify. Unless a custom reviewer sets its
+  own `max_findings`, groups ranked too far below `max_findings` to reach it
+  are not checked, and a failed call keeps them all, with a warning. Reports
+  from the same pass (including reports already merged by title with one from
+  that pass) are never merged either way, a `testing`, `docs`, `style` or
+  `maintainability` report is never merged with a report of another category,
+  the general pass keeps its report on a tie, and a merged report keeps the
+  team rule either report was filed under (when both were, the one with the
+  lower severity floor, so a dashboard rule is not lost to a repository
+  file's). A merged report keeps the general pass's
+  fingerprint (with the kind it shows), or the lower of the two when the
+  general pass made neither, so a rerun that merges differently does not
+  resolve its thread and post it again. A finding an earlier run posted on its
+  own and a later run merges into another stays open rather than counting as
+  fixed.
 - A failed specialist pass is a warning, not a partial review: the general
   pass alone decides what was reviewed. The review page tags each finding with
   the specialist that found it and shows how many ran.
@@ -1722,7 +1743,9 @@ name (`· reviewer API contracts`). Each takes:
   limits the findings kept, on the dashboard as well as on the change). Like
   the review-wide cap, it counts the findings a run reports: findings an
   incremental review carries over from files it did not review again are not
-  counted again. Like
+  counted again. A finding merged from several passes counts against the
+  first of their limits with room, and is not counted when the general pass
+  or a reviewer without a limit is behind it. Like
   specialists, they are reported whatever `review.categories` says, a reworded
   duplicate of a general finding is merged, and a failed pass is a warning.
 - **Trial runs:** the editor on the Guidance tab can try a reviewer, saved or

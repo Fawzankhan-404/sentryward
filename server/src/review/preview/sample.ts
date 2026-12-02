@@ -215,7 +215,9 @@ export const sampleGenerate: Generate = async <T>(request: GenerateRequest<T>): 
       ? SAMPLE_WALKTHROUGH
       : request.schemaName === "verification"
         ? { verdict: "confirmed", reason: "The failure path is in the diff." }
-        : { findings: SAMPLE_FINDINGS };
+        : request.schemaName === "finding_duplicates"
+          ? { groups: [] }
+          : { findings: SAMPLE_FINDINGS };
   return { object: object as T, model: request.model, inputTokens: 0, outputTokens: 0, latencyMs: 0 };
 };
 

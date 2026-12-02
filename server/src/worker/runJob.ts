@@ -630,9 +630,13 @@ async function runClaimedJob(job: ReviewJob, deps: RunJobDeps, progress: Progres
   let rejectedFindings: RejectedFinding[] | undefined;
   if (config.review.suppressIgnored) {
     const dismissed = { in: ["false_positive", "intentional"] satisfies IgnoreReason[] };
-    const [sameChange, recent] = await Promise.all([
+    const [sameChange, openRows, recent] = await Promise.all([
       prisma.finding.findMany({
         where: { repositoryId: repo.id, number: job.number, state: "ignored", ignoreReason: dismissed },
+        select: { fingerprint: true, mergedFingerprints: true },
+      }),
+      prisma.finding.findMany({
+        where: { repositoryId: repo.id, number: job.number, state: "open" },
         select: { fingerprint: true },
       }),
       prisma.finding.findMany({
@@ -642,7 +646,15 @@ async function runClaimedJob(job: ReviewJob, deps: RunJobDeps, progress: Progres
         select: { title: true, category: true, file: true, ignoreNote: true },
       }),
     ]);
-    ignoredFingerprints = new Set(sameChange.map((row) => row.fingerprint));
+    // A dismissed merged finding suppresses every report merged into it: the
+    // dismissed fingerprint alone is dropped before any merge, so its twin
+    // would come back with nothing to merge into. A twin a later run reported
+    // as a finding of its own and that is still open is left alone: dropping
+    // it would resolve that row as if fixed, though nobody fixed or dismissed it.
+    const open = new Set(openRows.map((row) => row.fingerprint));
+    ignoredFingerprints = new Set(
+      sameChange.flatMap((row) => [row.fingerprint, ...row.mergedFingerprints.filter((merged) => !open.has(merged))]),
+    );
     rejectedFindings = recent.map((row) => ({
       title: row.title,
       category: row.category,

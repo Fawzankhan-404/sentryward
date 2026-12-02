@@ -208,6 +208,19 @@ export const findingSchema = z.object({
   // never part of the fingerprint. Absent when it named none.
   claim: claimSchema.optional(),
   fingerprint: z.string(),
+  // Fingerprints of the reports a cross-pass merge folded into this one
+  // (validate/lensDedupe.ts mergeInto), never its own. Stored on the finding
+  // row so that dismissing the merged finding also suppresses each of them:
+  // otherwise the next run drops the dismissed report and posts its twin,
+  // which has nothing left to merge with. Absent when nothing was merged, and
+  // in results stored before it existed.
+  mergedFingerprints: z.array(z.string()).optional(),
+  // What the kept fingerprint was computed from, when a merge kept another
+  // report's fingerprint than the one whose content it shows. demoteFinding
+  // recomputes the fingerprint from these, so a demoted merged finding keeps
+  // the same anchor run to run. The file needs no copy: merges never cross
+  // files.
+  anchor: z.object({ title: z.string(), category: categorySchema }).optional(),
   // The model of the review pass that raised it (not the verifier's). Absent
   // for tool and rule findings, and in results stored before it was recorded.
   model: z.string().optional(),

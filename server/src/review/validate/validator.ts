@@ -52,6 +52,12 @@ export interface ModelValidationResult extends ValidationResult {
   // lines it replaces (the finding was kept). Keys, not a count: later stages
   // still drop findings, and only published ones should be counted.
   noopStripped: Set<string>;
+  // Every pass (`reviewer`, undefined for the general pass) whose report was
+  // kept or folded into each fingerprint. The cross-pass merges need all of
+  // them, not just the kept report's: a pass already behind a finding must
+  // not merge a second report into it, and a specialist report the general
+  // pass also made is exempt from the specialist's own limit.
+  passes: Map<string, Set<string | undefined>>;
 }
 
 // Survives demotion, which changes kind and so the fingerprint.
@@ -100,6 +106,8 @@ function isUnprovenBlocker(finding: ModelFinding, severity: Finding["severity"])
 // blocking (see isBlocking), and never more severe than it was. Kind is part
 // of the fingerprint, so it and the bucket follow. Only model findings are
 // demoted, and their fingerprint leaves the rule id out (validateFindings).
+// A merged finding is fingerprinted from its anchor (lensDedupe.ts mergeInto),
+// not the report whose words it shows, as it was before demotion.
 export function demoteFinding(finding: Finding, changeSet: ChangeSet): Finding {
   const kind = "verification_needed";
   return {
@@ -108,9 +116,9 @@ export function demoteFinding(finding: Finding, changeSet: ChangeSet): Finding {
     kind,
     fingerprint: fingerprint({
       file: finding.file,
-      category: finding.category,
+      category: finding.anchor?.category ?? finding.category,
       kind,
-      title: finding.title,
+      title: finding.anchor?.title ?? finding.title,
     }),
     bucket: bucketFor({ file: finding.file, startLine: finding.startLine, kind }, changeSet),
   };
@@ -166,6 +174,7 @@ export function validateFindings(
   let demoted = 0;
   const noopStripped = new Set<string>();
   const kept = new Map<string, Finding>();
+  const passes = new Map<string, Set<string | undefined>>();
 
   for (const candidate of raw) {
     let start = Math.round(candidate.startLine);
@@ -297,36 +306,40 @@ export function validateFindings(
 
     const existing = kept.get(finding.fingerprint);
     if (existing) drop("duplicate");
-    kept.set(finding.fingerprint, existing ? mergeDuplicate(existing, finding) : finding);
+    kept.set(finding.fingerprint, existing ? mergeDuplicate(existing, finding, config) : finding);
+    passes.set(finding.fingerprint, new Set([...(passes.get(finding.fingerprint) ?? []), finding.reviewer]));
   }
 
   const sorted = [...kept.values()].sort(compareFindings);
-  if (options.cap === false) return { findings: sorted, dropped, demoted, noopStripped };
+  if (options.cap === false) return { findings: sorted, dropped, demoted, noopStripped, passes };
   const capped = capFindings(sorted, config.review.maxFindings);
   if (capped.overLimit > 0) dropped.over_limit = capped.overLimit;
-  return { findings: capped.findings, dropped, demoted, noopStripped };
+  return { findings: capped.findings, dropped, demoted, noopStripped, passes };
 }
 
 // At most a custom reviewer's maxFindings of its findings, the most severe
 // first; findings arrive sorted by compareFindings, so the first ones are kept.
 // Applied before the review-wide cap, so one chatty reviewer cannot use up
-// the slots the general pass needs. A finding in `shared` (mergeAcrossLenses:
-// the general pass reported it too) neither counts nor is dropped, as the
-// general pass would have published it without the reviewer.
+// the slots the general pass needs. A merged finding stands for every pass
+// behind it (`contributors`, keyed by fingerprint): any one of them would have
+// published it alone, so it is kept if one has room and counts against the
+// first that does. One the general pass or a reviewer without a limit is
+// behind neither counts nor is dropped.
 export function capPerReviewer(
   findings: Finding[],
   config: Config,
-  shared: ReadonlySet<string> = new Set(),
+  contributors: ReadonlyMap<string, ReadonlySet<string | undefined>> = new Map(),
 ): { findings: Finding[]; overLimit: number } {
   const limits = new Map(config.reviewers.flatMap((reviewer) => (reviewer.maxFindings ? [[reviewer.id, reviewer.maxFindings] as const] : [])));
   if (!limits.size) return { findings, overLimit: 0 };
   const counts = new Map<string, number>();
   const kept = findings.filter((finding) => {
-    const limit = finding.reviewer !== undefined && !shared.has(finding.fingerprint) ? limits.get(finding.reviewer) : undefined;
-    if (limit === undefined) return true;
-    const count = (counts.get(finding.reviewer!) ?? 0) + 1;
-    counts.set(finding.reviewer!, count);
-    return count <= limit;
+    const passes = [...(contributors.get(finding.fingerprint) ?? [finding.reviewer])];
+    if (passes.some((pass) => pass === undefined || !limits.has(pass))) return true;
+    const room = passes.find((pass) => (counts.get(pass!) ?? 0) < limits.get(pass!)!);
+    if (room === undefined) return false;
+    counts.set(room, (counts.get(room) ?? 0) + 1);
+    return true;
   });
   return { findings: kept, overLimit: findings.length - kept.length };
 }
@@ -341,10 +354,29 @@ export function capFindings(findings: Finding[], max: number): { findings: Findi
 // claim must not be dropped through its twin's. A suggestion the kept report
 // lacks (none given, or removed as a no-op) comes from its twin, but only on
 // the same lines: the fingerprint leaves lines out, and a suggestion replaces
-// exactly the lines it was written for.
-function mergeDuplicate(existing: Finding, candidate: Finding): Finding {
+// exactly the lines it was written for. A rule its twin was reported under
+// stays on the kept report, or the rule's severity floor (verify) and label
+// (markdown) would be lost to a stronger report from a pass that never named
+// it; the kept report's severity is already at least the twin's. When both
+// were filed under different rules, only one id fits, so the one with the
+// lower floor stays: a dashboard rule's guard floor (config/resolve.ts) keeps
+// its findings from a repo file's higher floor, and losing it to the other
+// rule would let verify drop a demoted finding the workspace requires.
+// Reports the twin had folded in (mergedFingerprints) stay too, or dismissing
+// the kept report would not suppress them and they would be posted again.
+// Also used for lens merges (lensDedupe.ts), which run before the claim checks.
+export function mergeDuplicate(existing: Finding, candidate: Finding, config: Config): Finding {
   let kept = stronger(existing, candidate);
   const other = kept === existing ? candidate : existing;
+  if (other.source === "rule" && other.ruleId) {
+    const lowerFloor = severityRank(ruleFloor(config, other.ruleId)) < severityRank(ruleFloor(config, kept.ruleId));
+    if (kept.source !== "rule" || !kept.ruleId || lowerFloor) {
+      kept = { ...kept, source: "rule", ruleId: other.ruleId };
+    }
+  }
+  const folded = new Set([...(existing.mergedFingerprints ?? []), ...(candidate.mergedFingerprints ?? [])]);
+  folded.delete(kept.fingerprint);
+  if (folded.size) kept = { ...kept, mergedFingerprints: [...folded].sort() };
   if (
     kept.suggestion === undefined &&
     other.suggestion !== undefined &&

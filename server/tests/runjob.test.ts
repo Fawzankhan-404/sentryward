@@ -29,6 +29,7 @@ import { waitForLockWaiter } from "./helpers/locks.ts";
 import { holdChangeLock } from "../src/lib/changeLock.ts";
 import { mergePolicy, OPEN_LAYER, type PolicyLayer } from "../src/services/privacyPolicy.ts";
 import { WALKTHROUGH, fakeModel, modelFinding } from "./helpers/model.ts";
+import { SPECIALIST_INSTRUCTIONS } from "../src/review/llm/lenses.ts";
 import { EVERY_OUTPUT } from "./helpers/output.ts";
 
 let repositoryId: string;
@@ -49,6 +50,7 @@ async function seedIgnored(overrides: {
   title: string;
   ignoreReason: "false_positive" | "intentional" | "fix_later" | "not_specified";
   ignoreNote?: string;
+  mergedFingerprints?: string[];
 }) {
   await prisma.finding.create({
     data: {
@@ -59,6 +61,7 @@ async function seedIgnored(overrides: {
       ignoredAt: new Date(),
       ignoreReason: overrides.ignoreReason,
       ignoreNote: overrides.ignoreNote,
+      mergedFingerprints: overrides.mergedFingerprints,
       title: overrides.title,
       file: "src/app.ts",
       startLine: 11,
@@ -530,6 +533,89 @@ describe("runJob", () => {
     const result = stored.result as { findings: unknown[]; validation: { dropped: Record<string, number> } };
     expect(result.findings).toHaveLength(0);
     expect(result.validation.dropped.previously_ignored).toBe(1);
+  });
+
+  it("never reposts a report merged into a finding this team dismissed", async () => {
+    const job = await claimedJob();
+    // The dismissed finding was a merge kept under another pass's fingerprint;
+    // this run's report was folded into it, so it is dismissed too.
+    await seedIgnored({
+      number: 42,
+      fingerprint: "aaaa000000000000",
+      title: "b can overflow",
+      ignoreReason: "false_positive",
+      mergedFingerprints: [DEFAULT_FINGERPRINT],
+    });
+    const { runDeps, published } = deps({}, { code_review: { findings: [modelFinding()] }, walkthrough: WALKTHROUGH });
+
+    await runJob(job, runDeps);
+
+    expect(published.inline).toHaveLength(0);
+    const stored = await prisma.reviewJob.findUniqueOrThrow({ where: { id: job.id } });
+    const result = stored.result as { findings: unknown[]; validation: { dropped: Record<string, number> } };
+    expect(result.findings).toHaveLength(0);
+    expect(result.validation.dropped.previously_ignored).toBe(1);
+  });
+
+  it("never reposts a merged-in twin that comes back demoted", async () => {
+    const job = await claimedJob();
+    // mergeInto stores a folded report's verification_needed fingerprint too.
+    const demoted = fingerprint({ file: "src/app.ts", category: "bug", kind: "verification_needed", title: "b overflows for large a" });
+    await seedIgnored({
+      number: 42,
+      fingerprint: "aaaa000000000000",
+      title: "b can overflow",
+      ignoreReason: "false_positive",
+      mergedFingerprints: [DEFAULT_FINGERPRINT, demoted],
+    });
+    // An unproven blocker: the validator demotes it before the dismissal check.
+    const unproven = modelFinding({ severity: "critical", evidence: "unverified", evidenceNote: "" });
+    const { runDeps, published } = deps({}, { code_review: { findings: [unproven] }, walkthrough: WALKTHROUGH });
+
+    await runJob(job, runDeps);
+
+    expect(published.inline).toHaveLength(0);
+    const stored = await prisma.reviewJob.findUniqueOrThrow({ where: { id: job.id } });
+    const result = stored.result as { findings: unknown[]; validation: { dropped: Record<string, number> } };
+    expect(result.findings).toHaveLength(0);
+    expect(result.validation.dropped.previously_ignored).toBe(1);
+  });
+
+  it("still reports a merged-in twin that has an open finding of its own", async () => {
+    const job = await claimedJob();
+    // An earlier run merged this report into the dismissed finding; a later one
+    // reported it on its own, and nobody dismissed that one.
+    await seedIgnored({
+      number: 42,
+      fingerprint: "aaaa000000000000",
+      title: "b can overflow",
+      ignoreReason: "false_positive",
+      mergedFingerprints: [DEFAULT_FINGERPRINT],
+    });
+    await prisma.finding.create({
+      data: {
+        repositoryId,
+        number: 42,
+        fingerprint: DEFAULT_FINGERPRINT,
+        title: "b overflows for large a",
+        file: "src/app.ts",
+        startLine: 11,
+        severity: "major",
+        category: "bug",
+        kind: "potential_issue",
+        changeTitle: "t",
+      },
+    });
+    const { runDeps } = deps({}, { code_review: { findings: [modelFinding()] }, walkthrough: WALKTHROUGH });
+
+    await runJob(job, runDeps);
+
+    const stored = await prisma.reviewJob.findUniqueOrThrow({ where: { id: job.id } });
+    const result = stored.result as { findings: unknown[]; validation: { dropped: Record<string, number> } };
+    expect(result.findings).toHaveLength(1);
+    expect(result.validation.dropped.previously_ignored).toBeUndefined();
+    const twin = await prisma.finding.findFirstOrThrow({ where: { repositoryId, number: 42, fingerprint: DEFAULT_FINGERPRINT } });
+    expect(twin.state).toBe("open");
   });
 
   it("lists recent repo dismissals in the review prompt, excluding fix_later", async () => {
@@ -2675,6 +2761,29 @@ describe("privacy policy", () => {
     const text = JSON.stringify(rows);
     expect(text).not.toContain("overflows");
     expect(text).not.toContain("src/app.ts");
+  });
+
+  it("files the duplicate check under verify", async () => {
+    const job = await claimedJob();
+    const { runDeps, model } = deps(
+      { "base:.sentryward.yaml": 'review:\n  verify: "off"\n  deep:\n    enabled: true\n    specialists: [boundaries]\n' },
+      {
+        code_review: (request: { system?: string }) =>
+          request.system?.includes(SPECIALIST_INSTRUCTIONS.boundaries)
+            ? { findings: [modelFinding({ title: "Integer addition loses precision past 2^53", category: "logic" })] }
+            : { findings: [modelFinding()] },
+        finding_duplicates: { groups: [[0, 1]] },
+        walkthrough: WALKTHROUGH,
+      },
+    );
+
+    await runJob(job, runDeps);
+
+    expect(model.requests.filter((request) => request.schemaName === "finding_duplicates")).toHaveLength(1);
+    const purposes = (await auditRows(job.id)).map((row) => row.purpose);
+    // Verification is off, so the only verify row is the duplicate check.
+    expect(purposes.filter((purpose) => purpose === "verify")).toHaveLength(1);
+    expect(purposes).not.toContain("finding_duplicates");
   });
 
   it("records a failed request by its kind, never its message", async () => {
