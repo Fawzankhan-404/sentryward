@@ -59,8 +59,8 @@ const defaultDeps: RunRememberDeps = {
   policyFor,
 };
 
-// Marks a top-level answer as the one for this request, so a rerun edits it
-// instead of posting another.
+// Marks an answer (top-level or in a thread) as the one for this request, so
+// a rerun edits it instead of posting another.
 export function rememberMarker(commentId: string): string {
   return `<!-- sentryward:remember=${commentId} -->`;
 }
@@ -162,7 +162,10 @@ async function decide(
 
 // Whether the request is still this claim's to answer. The run's own bound
 // aborts it, but stale-lock recovery only moves the row on, so this is read
-// before posting. A gap remains between this read and the forge call.
+// before posting. Recovery between this read and the forge call (or after the
+// post, before the row is finished) is covered by the answer's marker: the
+// next claim edits that answer rather than posting another. Only two writes
+// in flight at once can still both post.
 async function stillClaimed(request: RememberRequest): Promise<boolean> {
   return (await prisma.rememberRequest.count({ where: { id: request.id, status: "running", attempts: request.attempts } })) > 0;
 }
@@ -217,10 +220,13 @@ export async function runRemember(request: RememberRequest, deps: RunRememberDep
   if (!(await stillClaimed(request))) return;
   const text = rememberAnswer(outcome, reason);
   const forge = deps.adapterFor(repo.connection);
+  // Marks the answer as this request's, in a thread too, so a rerun edits it.
+  const marker = rememberMarker(request.commentId);
   let replyId: string | null = null;
   try {
     if (request.threadId) {
-      replyId = await forge.replyToThread({ project: repo.fullPath, number: request.number }, request.threadId, withFooter(text));
+      const target = { project: repo.fullPath, number: request.number };
+      replyId = await forge.upsertThreadReply(target, request.threadId, marker, withFooter(text, marker));
     } else {
       // upsertComment reads only the project and number of a ref.
       const ref: ForgeRef = {
@@ -232,7 +238,6 @@ export async function runRemember(request: RememberRequest, deps: RunRememberDep
         startSha: "",
         headSha: "",
       };
-      const marker = rememberMarker(request.commentId);
       replyId = await forge.upsertComment(ref, marker, withFooter(text, marker));
     }
   } catch (err) {

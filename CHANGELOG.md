@@ -41,7 +41,9 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   be `/sentryward remember` on one line followed by whitespace, a colon or
   comma (`/sentryward remember: <convention>`), or the end of the comment
   (`/sentryward remember-me` is not it). An answer that cannot be posted is
-  retried after a backoff, and an outcome saved by turning suggestions off or
+  retried after a backoff, and a retried or recovered request edits the answer
+  an earlier attempt posted (in a thread too) instead of posting another. An
+  outcome saved by turning suggestions off or
   excluding the author is never replaced by the worker. NUL characters are
   dropped from a request rather than failing its delivery, and a failed run is
   recorded by its error's kind (noting a forge rate limit), never its message.

@@ -12,7 +12,7 @@ import { mergePolicy, OPEN_LAYER, policyFor } from "../src/services/privacyPolic
 import { executeRemember } from "../src/worker/executeRemember.ts";
 import { claimNextRemember, recoverStaleRemembers } from "../src/worker/rememberQueue.ts";
 import { pruneRuleHistory } from "../src/worker/retention.ts";
-import { runRemember, type RunRememberDeps } from "../src/worker/runRemember.ts";
+import { rememberMarker, runRemember, type RunRememberDeps } from "../src/worker/runRemember.ts";
 import { fetchStub } from "./helpers/fetchStub.ts";
 import { waitForLockWaiter, waitForRowLockWaiter } from "./helpers/locks.ts";
 import { fakeModel } from "./helpers/model.ts";
@@ -526,10 +526,10 @@ describe("worker", () => {
     },
   });
 
-  function fakeForge(overrides: Partial<Record<"replyToThread" | "upsertComment", (...args: unknown[]) => Promise<string>>> = {}) {
-    const replyToThread = vi.fn(overrides.replyToThread ?? (async () => "r1"));
+  function fakeForge(overrides: Partial<Record<"upsertThreadReply" | "upsertComment", (...args: unknown[]) => Promise<string>>> = {}) {
+    const upsertThreadReply = vi.fn(overrides.upsertThreadReply ?? (async () => "r1"));
     const upsertComment = vi.fn(overrides.upsertComment ?? (async () => "c1"));
-    return { forge: { replyToThread, upsertComment } as unknown as Forge, replyToThread, upsertComment };
+    return { forge: { upsertThreadReply, upsertComment } as unknown as Forge, upsertThreadReply, upsertComment };
   }
 
   function deps(answer: unknown, extra: Partial<RunRememberDeps> = {}) {
@@ -561,8 +561,10 @@ describe("worker", () => {
     // The rationale outlives the request and its excerpt, so it names no one.
     expect(suggestion.rationale).toBe("Requested with /sentryward remember.");
     expect(suggestion.evidence).toMatchObject({ findingIds: [], commentIds: [], changes: 1, excerpts: [{ kind: "request", repositoryId: repo.id, number: 42, text: CONVENTION }] });
-    expect(forge.replyToThread).toHaveBeenCalledOnce();
-    const [target, threadId, body] = forge.replyToThread.mock.calls[0]! as [unknown, string, string];
+    expect(forge.upsertThreadReply).toHaveBeenCalledOnce();
+    const [target, threadId, marker, body] = forge.upsertThreadReply.mock.calls[0]! as [unknown, string, string, string];
+    expect(marker).toBe(rememberMarker("701"));
+    expect(body).toContain(marker);
     expect(target).toEqual({ project: "acme/web", number: 42 });
     expect(threadId).toBe("700");
     expect(body).toContain("Drafted a rule");
@@ -582,7 +584,7 @@ describe("worker", () => {
 
     await runRemember(await queued(repo.id, { threadId: null, commentId: "501" }), runDeps);
 
-    expect(forge.replyToThread).not.toHaveBeenCalled();
+    expect(forge.upsertThreadReply).not.toHaveBeenCalled();
     const [ref, marker, body] = forge.upsertComment.mock.calls[0]! as [{ project: string; number: number }, string, string];
     expect(ref).toMatchObject({ project: "acme/web", number: 42 });
     expect(marker).toBe("<!-- sentryward:remember=501 -->");
@@ -597,7 +599,7 @@ describe("worker", () => {
 
     expect(model.requests).toHaveLength(0);
     expect(await prisma.ruleSuggestion.count()).toBe(0);
-    expect(forge.replyToThread.mock.calls[0]![2]).toContain("Rule suggestions are turned off");
+    expect(forge.upsertThreadReply.mock.calls[0]![3]).toContain("Rule suggestions are turned off");
     // Queued while suggestions were off: the row stays for the answer, the words do not.
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "done", outcome: "turned_off", text: "" });
   });
@@ -611,7 +613,7 @@ describe("worker", () => {
 
     expect(model.requests).toHaveLength(0);
     expect(await prisma.ruleSuggestion.count()).toBe(0);
-    expect(forge.replyToThread.mock.calls[0]![2]).toContain("Rule suggestions are turned off");
+    expect(forge.upsertThreadReply.mock.calls[0]![3]).toContain("Rule suggestions are turned off");
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "done", outcome: "turned_off", text: "" });
   });
 
@@ -623,7 +625,7 @@ describe("worker", () => {
     await runRemember(await queued(repo.id, { text: "" }), runDeps);
 
     expect(model.requests).toHaveLength(0);
-    expect(forge.replyToThread.mock.calls[0]![2]).toContain("/sentryward remember <convention>");
+    expect(forge.upsertThreadReply.mock.calls[0]![3]).toContain("/sentryward remember <convention>");
   });
 
   it("respects the privacy policy", async () => {
@@ -637,7 +639,7 @@ describe("worker", () => {
     await runRemember(await queued(repo.id), runDeps);
 
     expect(model.requests).toHaveLength(0);
-    const body = forge.replyToThread.mock.calls[0]![2] as string;
+    const body = forge.upsertThreadReply.mock.calls[0]![3] as string;
     expect(body).toContain("privacy settings do not allow");
     expect(body).not.toContain("turned off");
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ outcome: "blocked" });
@@ -651,7 +653,7 @@ describe("worker", () => {
     await runRemember(await queued(repo.id, { text: "why is this slow?" }), runDeps);
 
     expect(await prisma.ruleSuggestion.count()).toBe(0);
-    const body = forge.replyToThread.mock.calls[0]![2] as string;
+    const body = forge.upsertThreadReply.mock.calls[0]![3] as string;
     expect(body).toContain("No rule was drafted");
     expect(body).not.toContain("asks a question");
     // Nor kept: it could quote the request, and would outlive its text.
@@ -676,7 +678,7 @@ describe("worker", () => {
     await runRemember(await queued(repo.id), runDeps);
 
     expect(await prisma.ruleSuggestion.count({ where: { status: "pending" } })).toBe(0);
-    expect(forge.replyToThread.mock.calls[0]![2]).toContain("No rule was drafted");
+    expect(forge.upsertThreadReply.mock.calls[0]![3]).toContain("No rule was drafted");
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ outcome: "declined", reason: "an admin already rejected a rule like this one." });
   });
 
@@ -701,7 +703,7 @@ describe("worker", () => {
     await runRemember(await queued(repo.id), { ...runDeps, generateFor: () => generate });
 
     expect(await prisma.ruleSuggestion.count({ where: { status: "pending" } })).toBe(0);
-    expect(forge.replyToThread.mock.calls[0]![2]).toContain("No rule was drafted");
+    expect(forge.upsertThreadReply.mock.calls[0]![3]).toContain("No rule was drafted");
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ outcome: "declined" });
   });
 
@@ -737,7 +739,7 @@ describe("worker", () => {
 
     expect(model.requests).toHaveLength(1);
     expect(await prisma.ruleSuggestion.count()).toBe(0);
-    expect(forge.replyToThread.mock.calls[0]![2]).toContain("No rule was drafted");
+    expect(forge.upsertThreadReply.mock.calls[0]![3]).toContain("No rule was drafted");
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ outcome: "declined", reason: "an existing or pending rule already covers this one." });
   });
 
@@ -784,7 +786,7 @@ describe("worker", () => {
     );
 
     expect(model.requests).toHaveLength(0);
-    expect(forge.replyToThread.mock.calls[0]![2]).toContain("already asked to remember 5 conventions today");
+    expect(forge.upsertThreadReply.mock.calls[0]![3]).toContain("already asked to remember 5 conventions today");
   });
 
   it("allows 20 pending command suggestions per workspace", async () => {
@@ -799,7 +801,7 @@ describe("worker", () => {
     const next = deps(drafted());
     await runRemember(await queued(repo.id, { commentId: "800" }), next.runDeps);
     expect(next.model.requests).toHaveLength(0);
-    expect(next.forge.replyToThread.mock.calls[0]![2]).toContain("too many rules waiting");
+    expect(next.forge.upsertThreadReply.mock.calls[0]![3]).toContain("too many rules waiting");
   });
 
   it("counts pending suggestions again when saving", async () => {
@@ -816,7 +818,7 @@ describe("worker", () => {
     await runRemember(await queued(repo.id), { ...runDeps, generateFor: () => generate });
 
     expect(await prisma.ruleSuggestion.count({ where: { status: "pending", source: "command" } })).toBe(20);
-    expect(forge.replyToThread.mock.calls[0]![2]).toContain("too many rules waiting");
+    expect(forge.upsertThreadReply.mock.calls[0]![3]).toContain("too many rules waiting");
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ outcome: "limited" });
   });
 
@@ -914,7 +916,7 @@ describe("worker", () => {
     await runRemember(await queued(repo.id, { createdAt: new Date(Date.now() - 2 * 86_400_000) }), runDeps);
 
     expect(model.requests).toHaveLength(0);
-    expect(forge.replyToThread).not.toHaveBeenCalled();
+    expect(forge.upsertThreadReply).not.toHaveBeenCalled();
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "skipped", outcome: null, text: "", file: null, error: "Past the retention period" });
   });
 
@@ -931,7 +933,7 @@ describe("worker", () => {
     await runRemember(await queued(repo.id), { ...runDeps, generateFor: () => generate });
 
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "done", outcome: "turned_off", text: "" });
-    expect(forge.replyToThread.mock.calls[0]![2]).toContain("Rule suggestions are turned off");
+    expect(forge.upsertThreadReply.mock.calls[0]![3]).toContain("Rule suggestions are turned off");
   });
 
   it("does not post once the request is no longer this run's claim", async () => {
@@ -944,14 +946,14 @@ describe("worker", () => {
 
     await runRemember(claimed, runDeps);
 
-    expect(forge.replyToThread).not.toHaveBeenCalled();
+    expect(forge.upsertThreadReply).not.toHaveBeenCalled();
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "running", replyId: null });
   });
 
   it("waits longest before retrying an answer the forge rate-limited", async () => {
     const repo = await githubRepo();
     await enable();
-    const failing = fakeForge({ replyToThread: async () => { throw new ForgeError(403, "API rate limit exceeded", { rateLimited: true }); } });
+    const failing = fakeForge({ upsertThreadReply: async () => { throw new ForgeError(403, "API rate limit exceeded", { rateLimited: true }); } });
     const { runDeps } = deps(drafted(), { adapterFor: () => failing.forge });
     vi.spyOn(console, "error").mockImplementation(() => undefined);
     const before = Date.now();
@@ -974,8 +976,8 @@ describe("worker", () => {
 
     expect(model.requests).toHaveLength(0);
     // Generic: the change's readers are not told who the workspace excludes.
-    expect(forge.replyToThread.mock.calls[0]![2]).toContain("No rule was drafted from this request.");
-    expect(forge.replyToThread.mock.calls[0]![2]).not.toContain("account");
+    expect(forge.upsertThreadReply.mock.calls[0]![3]).toContain("No rule was drafted from this request.");
+    expect(forge.upsertThreadReply.mock.calls[0]![3]).not.toContain("account");
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "done", outcome: "excluded", text: "" });
   });
 
@@ -993,8 +995,8 @@ describe("worker", () => {
 
     expect(await prisma.ruleSuggestion.count()).toBe(0);
     // Generic: the change's readers are not told who the workspace excludes.
-    expect(forge.replyToThread.mock.calls[0]![2]).toContain("No rule was drafted from this request.");
-    expect(forge.replyToThread.mock.calls[0]![2]).not.toContain("account");
+    expect(forge.upsertThreadReply.mock.calls[0]![3]).toContain("No rule was drafted from this request.");
+    expect(forge.upsertThreadReply.mock.calls[0]![3]).not.toContain("account");
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "done", outcome: "excluded", text: "" });
   });
 
@@ -1024,15 +1026,53 @@ describe("worker", () => {
 
     expect(model.requests).toHaveLength(0);
     expect(await prisma.ruleSuggestion.count()).toBe(1);
-    expect(forge.replyToThread.mock.calls[0]![2]).toContain("Drafted a rule");
+    expect(forge.upsertThreadReply.mock.calls[0]![3]).toContain("Drafted a rule");
     expect(await prisma.rememberRequest.findFirst({ where: { commentId: "701" } })).toMatchObject({ status: "done", replyId: "r1" });
     expect(await claimNextRemember()).toBeNull();
+  });
+
+  it("edits a thread answer posted by a run that was recovered, instead of answering twice", async () => {
+    const repo = await githubRepo();
+    await enable();
+    // One thread on a forge that finds a reply by its marker, as both adapters do.
+    const thread: { id: string; body: string }[] = [];
+    let recoverDuringPost = true;
+    const upsertThreadReply = vi.fn(async (_target: unknown, _threadId: string, marker: string, body: string) => {
+      const existing = thread.find((reply) => reply.body.includes(marker));
+      if (existing) {
+        existing.body = body;
+        return existing.id;
+      }
+      thread.push({ id: `r${thread.length + 1}`, body });
+      if (recoverDuringPost) {
+        // The worker stalled after posting; recovery requeued the request
+        // before this run could finish it.
+        recoverDuringPost = false;
+        await prisma.rememberRequest.updateMany({ data: { status: "queued", lockedAt: null } });
+      }
+      return thread.at(-1)!.id;
+    });
+    const forge = { upsertThreadReply, upsertComment: vi.fn() } as unknown as Forge;
+    const { model, runDeps } = deps(drafted(), { adapterFor: () => forge });
+
+    const first = await queued(repo.id);
+    await runRemember(first, runDeps);
+    // Not finished by the run that lost its claim.
+    expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "queued", replyId: null });
+
+    await runRemember((await claimNextRemember())!, runDeps);
+
+    expect(model.requests).toHaveLength(1);
+    expect(upsertThreadReply).toHaveBeenCalledTimes(2);
+    expect(thread).toHaveLength(1);
+    expect(thread[0]!.body).toContain("Drafted a rule");
+    expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "done", replyId: "r1", attempts: 2 });
   });
 
   it("retries an answer that could not be posted, without drafting again", async () => {
     const repo = await githubRepo();
     await enable();
-    const failing = fakeForge({ replyToThread: async () => { throw new Error("forge down"); } });
+    const failing = fakeForge({ upsertThreadReply: async () => { throw new Error("forge down"); } });
     const first = deps(drafted(), { adapterFor: () => failing.forge });
     vi.spyOn(console, "error").mockImplementation(() => undefined);
 
@@ -1055,14 +1095,14 @@ describe("worker", () => {
 
     expect(second.model.requests).toHaveLength(0);
     expect(await prisma.ruleSuggestion.count()).toBe(1);
-    expect(second.forge.replyToThread.mock.calls[0]![2]).toContain("Drafted a rule");
+    expect(second.forge.upsertThreadReply.mock.calls[0]![3]).toContain("Drafted a rule");
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "done", replyId: "r1", error: null, attempts: 2 });
   });
 
   it("stops retrying an answer once out of attempts", async () => {
     const repo = await githubRepo();
     await enable();
-    const failing = fakeForge({ replyToThread: async () => { throw new Error("forge down"); } });
+    const failing = fakeForge({ upsertThreadReply: async () => { throw new Error("forge down"); } });
     const { runDeps } = deps(drafted(), { adapterFor: () => failing.forge });
     vi.spyOn(console, "error").mockImplementation(() => undefined);
 
@@ -1089,7 +1129,7 @@ describe("worker", () => {
     await runRemember(await queued(repo.id), { ...runDeps, generateFor: () => generate });
 
     expect(await prisma.ruleSuggestion.count()).toBe(0);
-    expect(forge.replyToThread.mock.calls[0]![2]).toContain("turned off");
+    expect(forge.upsertThreadReply.mock.calls[0]![3]).toContain("turned off");
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "done", outcome: "turned_off", text: "" });
   });
 
@@ -1108,7 +1148,7 @@ describe("worker", () => {
     await runRemember(await queued(repo.id), { ...runDeps, generateFor: () => generate });
 
     expect(await prisma.ruleSuggestion.count()).toBe(0);
-    expect(forge.replyToThread.mock.calls[0]![2]).toContain("turned off");
+    expect(forge.upsertThreadReply.mock.calls[0]![3]).toContain("turned off");
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "done", outcome: "turned_off", text: "" });
   });
 
@@ -1132,7 +1172,7 @@ describe("worker", () => {
 
     expect(aborted).toBe(true);
     expect(await prisma.ruleSuggestion.count()).toBe(0);
-    expect(forge.replyToThread.mock.calls[0]![2]).toContain("turned off");
+    expect(forge.upsertThreadReply.mock.calls[0]![3]).toContain("turned off");
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ outcome: "turned_off", text: "" });
   });
 
@@ -1166,7 +1206,7 @@ describe("worker", () => {
     release();
     await expect(background).rejects.toThrow();
     expect(await prisma.ruleSuggestion.count()).toBe(0);
-    expect(forge.replyToThread).not.toHaveBeenCalled();
+    expect(forge.upsertThreadReply).not.toHaveBeenCalled();
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "failed", outcome: null });
   });
 

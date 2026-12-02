@@ -84,8 +84,8 @@ export async function retryRemember(
 
 // A worker that died mid-request: back to the queue, or failed once out of
 // attempts. A rerun never drafts twice (the outcome is stored before the
-// reply is posted), but a reply posted just before the crash may be posted
-// again on a thread; a top-level reply is edited in place.
+// reply is posted), and a reply posted just before the crash is found by its
+// marker and edited in place, in a thread or at the top level.
 export async function recoverStaleRemembers(lockTimeoutMs: number, maxAttempts: number): Promise<number> {
   const cutoff = new Date(Date.now() - lockTimeoutMs);
   const [requeued, failed] = await prisma.$transaction([
