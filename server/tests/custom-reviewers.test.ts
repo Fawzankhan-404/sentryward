@@ -238,7 +238,7 @@ describe("capPerReviewer", () => {
       finding({ title: "Response drops the id field silently", reviewer: "api-contracts", fingerprint: "c1" }),
       finding({ title: "Status code changed", reviewer: "api-contracts", severity: "critical", startLine: 12, endLine: 12, fingerprint: "c2" }),
       finding({ title: "Pagination cursor renamed", reviewer: "api-contracts", severity: "minor", startLine: 13, endLine: 13, fingerprint: "c3" }),
-    ]);
+    ], cfg);
     expect(lensed.merged).toBe(1);
     // Kept under the general pass's fingerprint (lensDedupe.ts, mergeInto).
     expect([...lensed.shared]).toEqual(["g"]);

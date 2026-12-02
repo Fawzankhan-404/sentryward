@@ -6,7 +6,9 @@ import type { ContextSource } from "../src/review/context/gather.ts";
 import { repairVerificationOutput, verificationOutputSchema } from "../src/review/llm/schemas.ts";
 import type { ModelFinding } from "../src/review/llm/schemas.ts";
 import { fingerprint } from "../src/review/core/fingerprint.ts";
+import type { Finding } from "../src/review/core/models.ts";
 import { runReview } from "../src/review/pipeline.ts";
+import { verifyFindings } from "../src/review/validate/verify.ts";
 import { toMarkdown } from "../src/review/render/markdown.ts";
 import { makeChangeSet } from "./helpers/changeSet.ts";
 import { fakeModel, modelFinding } from "./helpers/model.ts";
@@ -73,6 +75,43 @@ describe("verifying findings", () => {
 
     expect(result.findings).toEqual([]);
     expect(result.validation.dropped).toEqual({ previously_ignored: 1 });
+  });
+
+  it("keeps what a merged finding folded in when its demotion lands on another finding", async () => {
+    const base: Finding = {
+      file: "src/app.ts",
+      startLine: 11,
+      endLine: 11,
+      severity: "critical",
+      category: "bug",
+      kind: "potential_issue",
+      effort: "quick_win",
+      title: "b overflows for large a",
+      body: "Adding one can exceed the safe integer range.",
+      confidence: 0.9,
+      evidence: "execution_path",
+      evidenceNote: "n",
+      evidenceFiles: [],
+      verification: "not_checked",
+      source: "llm",
+      fingerprint: "m",
+      bucket: "actionable",
+    };
+    // Both demote onto one fingerprint; the stronger report is not the merged one.
+    const merged = { ...base, mergedFingerprints: ["b"] };
+    const other = { ...base, kind: "nitpick" as const, confidence: 0.95, fingerprint: "n" };
+    const model = fakeModel({ verification: { verdict: "uncertain", reason: "" } });
+    const result = await verifyFindings({
+      findings: [merged, other],
+      changeSet: makeChangeSet(),
+      chunks: [],
+      config: config({ review: { severityFloor: "info" } }),
+      generate: model.generate,
+      concurrency: 2,
+    });
+
+    expect(result.dropped).toEqual({ duplicate: 1 });
+    expect(result.findings).toMatchObject([{ confidence: 0.95, kind: "verification_needed", mergedFingerprints: ["b"] }]);
   });
 
   it("drops an uncertain finding the demotion takes below the floor", async () => {

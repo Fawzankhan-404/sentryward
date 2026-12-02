@@ -12,7 +12,7 @@ import { VERIFY_SYSTEM_PROMPT } from "../llm/prompt.ts";
 import { errorMessage, failedUsage, modelChain, spentBy, type Generate } from "../llm/providers.ts";
 import { VERIFY_OUTPUT_TOKENS, verifyFinding, type FindingVerification } from "../llm/verify.ts";
 import { ruleFloor } from "../rules.ts";
-import { compareFindings, demoteFinding, stronger, type DropReason } from "./validator.ts";
+import { compareFindings, demoteFinding, mergeDuplicate, type DropReason } from "./validator.ts";
 
 export interface VerifyInput {
   findings: Finding[];
@@ -170,10 +170,11 @@ export async function verifyFindings(input: VerifyInput): Promise<VerifyResult> 
       drop("previously_ignored");
       continue;
     }
-    // A demoted finding can land on the fingerprint of one already kept.
+    // A demoted finding can land on the fingerprint of one already kept. Merged
+    // as duplicates are, so neither report's folded-in fingerprints or rule is lost.
     const existing = kept.get(next.fingerprint);
     if (existing) drop("duplicate");
-    kept.set(next.fingerprint, existing ? stronger(existing, next) : next);
+    kept.set(next.fingerprint, existing ? mergeDuplicate(existing, next, config) : next);
   }
 
   if (failures.length) {

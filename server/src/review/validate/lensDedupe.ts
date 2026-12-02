@@ -1,3 +1,4 @@
+import type { Config } from "../config/schema.ts";
 import type { Finding } from "../core/models.ts";
 import type { Category } from "../core/severity.ts";
 import { compareFindings, mergeDuplicate } from "./validator.ts";
@@ -90,11 +91,18 @@ export interface LensMerge {
 // alone cannot carry a dismissal, as the next run drops the dismissed report
 // before any merge and its twin would come back on its own. `anchor` keeps
 // what the anchor fingerprint was computed from, for demoteFinding.
-export function mergeInto(kept: Finding[], passes: Set<string | undefined>[], index: number, finding: Finding, from: Set<string | undefined>): void {
+export function mergeInto(
+  kept: Finding[],
+  passes: Set<string | undefined>[],
+  index: number,
+  finding: Finding,
+  from: Set<string | undefined>,
+  config: Config,
+): void {
   const current = kept[index]!;
   const anchor = anchorFingerprint(current.fingerprint, passes[index]!, finding.fingerprint, from);
   const source = fingerprintSource(anchor === current.fingerprint ? current : finding);
-  const merged: Finding = { ...mergeDuplicate(current, finding), fingerprint: anchor };
+  const merged: Finding = { ...mergeDuplicate(current, finding, config), fingerprint: anchor };
   const folded = new Set([
     ...(current.mergedFingerprints ?? []),
     ...(finding.mergedFingerprints ?? []),
@@ -139,7 +147,11 @@ export function sharedWithGeneral(kept: Finding[], passes: Set<string | undefine
 // `reported` (validateFindings' `passes`) names every pass behind each
 // finding already merged by fingerprint; without it, a finding stands for its
 // own reviewer alone.
-export function mergeAcrossLenses(findings: Finding[], reported?: ReadonlyMap<string, ReadonlySet<string | undefined>>): LensMerge {
+export function mergeAcrossLenses(
+  findings: Finding[],
+  config: Config,
+  reported?: ReadonlyMap<string, ReadonlySet<string | undefined>>,
+): LensMerge {
   const own = (finding: Finding): Set<string | undefined> => new Set(reported?.get(finding.fingerprint) ?? [finding.reviewer]);
   const ordered = findings.map((finding) => ({ finding, from: own(finding) }));
   ordered.sort((a, b) => Number(!a.from.has(undefined)) - Number(!b.from.has(undefined)));
@@ -153,7 +165,7 @@ export function mergeAcrossLenses(findings: Finding[], reported?: ReadonlyMap<st
       passes.push(from);
       continue;
     }
-    mergeInto(kept, passes, index, finding, from);
+    mergeInto(kept, passes, index, finding, from, config);
     merged += 1;
   }
   // Both before sorting, which reorders `kept` but not `passes`.

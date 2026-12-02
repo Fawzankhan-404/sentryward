@@ -571,20 +571,20 @@ describe("mergeAcrossLenses", () => {
     const same = mergeAcrossLenses([
       finding({ reviewer: "tests", fingerprint: "1" }),
       finding({ reviewer: "tests", title: "b overflows for very large a", fingerprint: "2" }),
-    ]);
+    ], config());
     expect(same).toMatchObject({ merged: 0 });
     expect(same.findings).toHaveLength(2);
 
-    const apart = mergeAcrossLenses([finding({ fingerprint: "1" }), finding({ reviewer: "tests", startLine: 30, endLine: 30, fingerprint: "2" })]);
+    const apart = mergeAcrossLenses([finding({ fingerprint: "1" }), finding({ reviewer: "tests", startLine: 30, endLine: 30, fingerprint: "2" })], config());
     expect(apart.merged).toBe(0);
   });
 
   it("merges matching titles filed under different categories, but not different titles on the same lines", () => {
-    const filed = mergeAcrossLenses([finding({ fingerprint: "g" }), finding({ reviewer: "tests", category: "logic", title: "b overflows for very large a", fingerprint: "s" })]);
+    const filed = mergeAcrossLenses([finding({ fingerprint: "g" }), finding({ reviewer: "tests", category: "logic", title: "b overflows for very large a", fingerprint: "s" })], config());
     expect(filed.merged).toBe(1);
     expect([...filed.contributors.get(filed.findings[0]!.fingerprint)!]).toEqual([undefined, "tests"]);
 
-    const different = mergeAcrossLenses([finding({ fingerprint: "g" }), finding({ reviewer: "tests", title: "c is computed from a stale value", fingerprint: "s" })]);
+    const different = mergeAcrossLenses([finding({ fingerprint: "g" }), finding({ reviewer: "tests", title: "c is computed from a stale value", fingerprint: "s" })], config());
     expect(different.merged).toBe(0);
     expect([...different.contributors.get("s")!]).toEqual(["tests"]);
   });
@@ -593,16 +593,16 @@ describe("mergeAcrossLenses", () => {
     const gap = mergeAcrossLenses([
       finding({ category: "logic", fingerprint: "g" }),
       finding({ reviewer: "tests", category: "testing", title: "b overflows for large a has no test", fingerprint: "s" }),
-    ]);
+    ], config());
     expect(gap.merged).toBe(0);
     expect(gap.findings.map((f) => f.fingerprint).sort()).toEqual(["g", "s"]);
   });
 
   it("keeps the general report on a tie and the stronger one otherwise", () => {
-    const tie = mergeAcrossLenses([finding({ reviewer: "tests", fingerprint: "s" }), finding({ fingerprint: "g" })]);
+    const tie = mergeAcrossLenses([finding({ reviewer: "tests", fingerprint: "s" }), finding({ fingerprint: "g" })], config());
     expect(tie.findings.map((f) => f.fingerprint)).toEqual(["g"]);
 
-    const stronger = mergeAcrossLenses([finding({ fingerprint: "g" }), finding({ reviewer: "tests", severity: "critical", fingerprint: "s" })]);
+    const stronger = mergeAcrossLenses([finding({ fingerprint: "g" }), finding({ reviewer: "tests", severity: "critical", fingerprint: "s" })], config());
     // The stronger report, under the general pass's fingerprint.
     expect(stronger.findings.map((f) => [f.reviewer, f.severity, f.fingerprint])).toEqual([["tests", "critical", "g"]]);
   });
@@ -613,7 +613,7 @@ describe("mergeAcrossLenses", () => {
       finding({ reviewer: "naming", severity: "major", fingerprint: "a1" }),
       finding({ reviewer: "tests", severity: "critical", fingerprint: "b1" }),
       finding({ reviewer: "naming", title: "b overflows for very large a", fingerprint: "a2" }),
-    ]);
+    ], config());
     expect(result.merged).toBe(2);
     expect(result.findings.map((f) => [f.reviewer, f.fingerprint])).toEqual([
       ["tests", "g"],
@@ -634,11 +634,12 @@ describe("mergeAcrossLenses", () => {
     const reported = new Map([["g", new Set([undefined, "tests"])]]);
     const result = mergeAcrossLenses(
       [finding({ fingerprint: "g" }), finding({ reviewer: "tests", title: "b overflows for very large a", fingerprint: "s" })],
+      config(),
       reported,
     );
     expect(result.merged).toBe(0);
     // A specialist report the general pass also made is exempt from its limit.
-    const kept = mergeAcrossLenses([finding({ reviewer: "tests", fingerprint: "s" })], new Map([["s", new Set([undefined, "tests"])]]));
+    const kept = mergeAcrossLenses([finding({ reviewer: "tests", fingerprint: "s" })], config(), new Map([["s", new Set([undefined, "tests"])]]));
     expect([...kept.shared]).toEqual(["s"]);
   });
 
@@ -649,7 +650,7 @@ describe("mergeAcrossLenses", () => {
     const one = mergeAcrossLenses([
       finding({ claim, fingerprint: "g" }),
       finding({ reviewer: "tests", category: "logic", title: "b overflows for very large a", fingerprint: "s" }),
-    ]);
+    ], config());
     expect(one.merged).toBe(1);
     expect(one.findings[0]!.fingerprint).toBe("g");
     expect(one.findings[0]!.claim).toBeUndefined();
@@ -657,7 +658,7 @@ describe("mergeAcrossLenses", () => {
     const both = mergeAcrossLenses([
       finding({ claim, fingerprint: "g" }),
       finding({ reviewer: "tests", claim, title: "b overflows for very large a", fingerprint: "s" }),
-    ]);
+    ], config());
     expect(both.findings[0]!.claim).toEqual(claim);
   });
 
@@ -665,7 +666,7 @@ describe("mergeAcrossLenses", () => {
     const result = mergeAcrossLenses([
       finding({ fingerprint: "g" }),
       finding({ reviewer: "tests", severity: "minor", title: "b overflows for very large a", suggestion: "const b = BigInt(a);", fingerprint: "s" }),
-    ]);
+    ], config());
     expect(result.findings.map((f) => [f.fingerprint, f.suggestion])).toEqual([["g", "const b = BigInt(a);"]]);
   });
 });

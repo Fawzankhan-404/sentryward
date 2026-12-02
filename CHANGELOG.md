@@ -939,7 +939,13 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   maintainability report is never merged with a report of another category. A merged report keeps its claim only if
   both reports made one, so a refuted claim no longer drops a problem its twin
   reported without one, and it keeps the team rule either report was filed
-  under, so the rule's severity floor and label survive the merge.
+  under, so the rule's severity floor and label survive the merge. When both
+  were filed under different rules, the one with the lower severity floor is
+  kept, so a dashboard rule is not lost to a repository file's. Two findings
+  that verification demotes onto one fingerprint keep the reports merged into
+  either, so dismissing the result still covers them all. Dismissing a merged
+  finding no longer resolves a report merged into it that a later run kept as
+  an open finding of its own.
 - An invalid **Max inline comments** value marks the Display tab with an error,
   as other fields do, instead of disabling save with no tab showing why.
 - Saving the global config or a repository's settings from a page loaded

@@ -49,7 +49,7 @@ const callSite = finding({
 });
 
 function run(findings: Finding[], respond: unknown, maxFindings = config.review.maxFindings, settings = config) {
-  const lensed = mergeAcrossLenses(findings);
+  const lensed = mergeAcrossLenses(findings, config);
   const model = fakeModel({ finding_duplicates: respond });
   const result = dedupeAcrossLenses({
     findings: lensed.findings,
@@ -127,11 +127,38 @@ describe("mergeDuplicate", () => {
   it("keeps the rule a weaker twin was reported under", () => {
     const rule = finding({ source: "rule", ruleId: "no-overwrite", confidence: 0.85, fingerprint: "g" });
     const specialist = finding({ reviewer: "naming", title: "Outcome is lost", confidence: 0.95, fingerprint: "n" });
-    for (const merged of [mergeDuplicate(rule, specialist), mergeDuplicate(specialist, rule)]) {
+    for (const merged of [mergeDuplicate(rule, specialist, config), mergeDuplicate(specialist, rule, config)]) {
       expect(merged).toMatchObject({ fingerprint: "n", reviewer: "naming", source: "rule", ruleId: "no-overwrite" });
     }
-    expect(mergeDuplicate(specialist, finding({ confidence: 0.5 }))).toMatchObject({ source: "llm" });
-    expect(mergeDuplicate(specialist, finding({ confidence: 0.5 })).ruleId).toBeUndefined();
+    expect(mergeDuplicate(specialist, finding({ confidence: 0.5 }), config)).toMatchObject({ source: "llm" });
+    expect(mergeDuplicate(specialist, finding({ confidence: 0.5 }), config).ruleId).toBeUndefined();
+  });
+
+  it("keeps the rule with the lower floor when both reports name one", () => {
+    const rule = (id: string) => ({ id, description: `Rule ${id}.`, severity: "major" as const });
+    // The dashboard rule is held to the dashboard's floor (info), the file's to
+    // the file's (major): losing the dashboard rule would let verify drop a
+    // demoted report of it.
+    const guarded = resolveConfig({
+      global: { review: { severityFloor: "info" }, rules: [rule("dashboard")] },
+      repoFile: { review: { severityFloor: "major" }, rules: [rule("file")] },
+    }).config;
+    const dashboard = finding({ source: "rule", ruleId: "dashboard", confidence: 0.6 });
+    const file = finding({ source: "rule", ruleId: "file", confidence: 0.95 });
+    for (const merged of [mergeDuplicate(dashboard, file, guarded), mergeDuplicate(file, dashboard, guarded)]) {
+      expect(merged).toMatchObject({ confidence: 0.95, source: "rule", ruleId: "dashboard" });
+    }
+    // Equal floors: the stronger report keeps its own rule.
+    expect(mergeDuplicate(dashboard, file, config).ruleId).toBe("file");
+  });
+
+  it("keeps the fingerprints both reports had folded in", () => {
+    const kept = finding({ confidence: 0.95, mergedFingerprints: ["a"] });
+    const twin = finding({ confidence: 0.5, mergedFingerprints: ["b", "g"] });
+    for (const merged of [mergeDuplicate(kept, twin, config), mergeDuplicate(twin, kept, config)]) {
+      expect(merged).toMatchObject({ confidence: 0.95, mergedFingerprints: ["a", "b"] });
+    }
+    expect(mergeDuplicate(finding(), finding({ confidence: 0.5 }), config).mergedFingerprints).toBeUndefined();
   });
 });
 
@@ -255,7 +282,7 @@ describe("dedupeAcrossLenses", () => {
   });
 
   it("never asks about a pass's report beside a finding that pass is already behind", async () => {
-    const lensed = mergeAcrossLenses([general, naming], new Map([["g", new Set([undefined, "naming"])]]));
+    const lensed = mergeAcrossLenses([general, naming], config, new Map([["g", new Set([undefined, "naming"])]]));
     const model = fakeModel({ finding_duplicates: { groups: [[0, 1]] } });
     const deduped = await dedupeAcrossLenses({
       findings: lensed.findings,
@@ -304,7 +331,7 @@ describe("dedupeAcrossLenses", () => {
 describe("merged fingerprints", () => {
   it("records the folded fingerprints of a title merge, never the kept one", () => {
     const twin = finding({ reviewer: "naming", severity: "major", title: "A running draft can overwrite the privacy decision", fingerprint: "n" });
-    const merged = mergeAcrossLenses([general, twin]);
+    const merged = mergeAcrossLenses([general, twin], config);
     expect(merged.findings.map((f) => [f.fingerprint, f.mergedFingerprints])).toEqual([["g", ["n"]]]);
   });
 
@@ -314,12 +341,12 @@ describe("merged fingerprints", () => {
   });
 
   it("leaves an unmerged finding without them", () => {
-    expect(mergeAcrossLenses([general]).findings[0]!.mergedFingerprints).toBeUndefined();
+    expect(mergeAcrossLenses([general], config).findings[0]!.mergedFingerprints).toBeUndefined();
   });
 
   it("keeps a maintainability report apart from the bug it sits on", () => {
     const refactor = finding({ reviewer: "maintainability", category: "maintainability", title: "A running draft can overwrite a privacy decision twice over", fingerprint: "m" });
-    expect(mergeAcrossLenses([general, refactor]).findings).toHaveLength(2);
+    expect(mergeAcrossLenses([general, refactor], config).findings).toHaveLength(2);
   });
 
   it("demotes a merged finding under its anchor, not the words it shows", async () => {

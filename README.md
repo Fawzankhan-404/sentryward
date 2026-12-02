@@ -1695,10 +1695,12 @@ one kind of defect only:
   own `max_findings`, groups ranked too far below `max_findings` to reach it
   are not checked, and a failed call keeps them all, with a warning. Reports
   from the same pass (including reports already merged by title with one from
-  that pass) are never merged either way, a `testing`, `docs` or `style`
-  report is never merged with a report of another category, the general pass
-  keeps its report on a tie, and a merged report keeps the team rule either
-  report was filed under. A merged report keeps the general pass's
+  that pass) are never merged either way, a `testing`, `docs`, `style` or
+  `maintainability` report is never merged with a report of another category,
+  the general pass keeps its report on a tie, and a merged report keeps the
+  team rule either report was filed under (when both were, the one with the
+  lower severity floor, so a dashboard rule is not lost to a repository
+  file's). A merged report keeps the general pass's
   fingerprint, or the lower of the two when the general pass made neither, so
   a rerun that merges differently does not resolve its thread and post it
   again.

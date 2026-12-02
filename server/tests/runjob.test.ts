@@ -557,6 +557,43 @@ describe("runJob", () => {
     expect(result.validation.dropped.previously_ignored).toBe(1);
   });
 
+  it("still reports a merged-in twin that has an open finding of its own", async () => {
+    const job = await claimedJob();
+    // An earlier run merged this report into the dismissed finding; a later one
+    // reported it on its own, and nobody dismissed that one.
+    await seedIgnored({
+      number: 42,
+      fingerprint: "aaaa000000000000",
+      title: "b can overflow",
+      ignoreReason: "false_positive",
+      mergedFingerprints: [DEFAULT_FINGERPRINT],
+    });
+    await prisma.finding.create({
+      data: {
+        repositoryId,
+        number: 42,
+        fingerprint: DEFAULT_FINGERPRINT,
+        title: "b overflows for large a",
+        file: "src/app.ts",
+        startLine: 11,
+        severity: "major",
+        category: "bug",
+        kind: "potential_issue",
+        changeTitle: "t",
+      },
+    });
+    const { runDeps } = deps({}, { code_review: { findings: [modelFinding()] }, walkthrough: WALKTHROUGH });
+
+    await runJob(job, runDeps);
+
+    const stored = await prisma.reviewJob.findUniqueOrThrow({ where: { id: job.id } });
+    const result = stored.result as { findings: unknown[]; validation: { dropped: Record<string, number> } };
+    expect(result.findings).toHaveLength(1);
+    expect(result.validation.dropped.previously_ignored).toBeUndefined();
+    const twin = await prisma.finding.findFirstOrThrow({ where: { repositoryId, number: 42, fingerprint: DEFAULT_FINGERPRINT } });
+    expect(twin.state).toBe("open");
+  });
+
   it("lists recent repo dismissals in the review prompt, excluding fix_later", async () => {
     const job = await claimedJob();
     await seedIgnored({ number: 7, fingerprint: "aaaa000000000000", title: "nullable config read", ignoreReason: "false_positive", ignoreNote: "config is always set by the loader" });

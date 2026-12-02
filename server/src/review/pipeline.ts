@@ -468,7 +468,7 @@ export async function runReview(input: RunReviewInput, deps: ReviewDeps): Promis
   // Specialists may describe a problem the general pass also found in other
   // words; exact repeats were already merged by fingerprint. Rewordings whose
   // titles still match are merged here, without a model call.
-  const lensed = mergeAcrossLenses(validation.findings, validation.passes);
+  const lensed = mergeAcrossLenses(validation.findings, config, validation.passes);
   if (lensed.merged > 0) validation.dropped.duplicate = (validation.dropped.duplicate ?? 0) + lensed.merged;
   let claims: { findings: Finding[]; dropped: Partial<Record<DropReason, number>> } = { findings: lensed.findings, dropped: {} };
   const checking = config.review.checkClaims && deps.context !== undefined;

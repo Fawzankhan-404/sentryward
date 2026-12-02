@@ -171,7 +171,7 @@ export async function dedupeAcrossLenses(input: DedupeInput): Promise<DedupeResu
           !mergeableCategories(kept[target]!.category, kept[index]!.category)
         )
           continue;
-        mergeInto(kept, passes, target, kept[index]!, passes[index]!);
+        mergeInto(kept, passes, target, kept[index]!, passes[index]!, input.config);
         removed.add(findings[index]!);
         used.add(i);
         mergedAny = true;

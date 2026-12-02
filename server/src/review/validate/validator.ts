@@ -306,7 +306,7 @@ export function validateFindings(
 
     const existing = kept.get(finding.fingerprint);
     if (existing) drop("duplicate");
-    kept.set(finding.fingerprint, existing ? mergeDuplicate(existing, finding) : finding);
+    kept.set(finding.fingerprint, existing ? mergeDuplicate(existing, finding, config) : finding);
     passes.set(finding.fingerprint, new Set([...(passes.get(finding.fingerprint) ?? []), finding.reviewer]));
   }
 
@@ -354,14 +354,26 @@ export function capFindings(findings: Finding[], max: number): { findings: Findi
 // exactly the lines it was written for. A rule its twin was reported under
 // stays on the kept report, or the rule's severity floor (verify) and label
 // (markdown) would be lost to a stronger report from a pass that never named
-// it; the kept report's severity is already at least the twin's. Also used
-// for lens merges (lensDedupe.ts), which run before the claim checks.
-export function mergeDuplicate(existing: Finding, candidate: Finding): Finding {
+// it; the kept report's severity is already at least the twin's. When both
+// were filed under different rules, only one id fits, so the one with the
+// lower floor stays: a dashboard rule's guard floor (config/resolve.ts) keeps
+// its findings from a repo file's higher floor, and losing it to the other
+// rule would let verify drop a demoted finding the workspace requires.
+// Reports the twin had folded in (mergedFingerprints) stay too, or dismissing
+// the kept report would not suppress them and they would be posted again.
+// Also used for lens merges (lensDedupe.ts), which run before the claim checks.
+export function mergeDuplicate(existing: Finding, candidate: Finding, config: Config): Finding {
   let kept = stronger(existing, candidate);
   const other = kept === existing ? candidate : existing;
-  if (other.source === "rule" && kept.source !== "rule" && other.ruleId) {
-    kept = { ...kept, source: "rule", ruleId: other.ruleId };
+  if (other.source === "rule" && other.ruleId) {
+    const lowerFloor = severityRank(ruleFloor(config, other.ruleId)) < severityRank(ruleFloor(config, kept.ruleId));
+    if (kept.source !== "rule" || !kept.ruleId || lowerFloor) {
+      kept = { ...kept, source: "rule", ruleId: other.ruleId };
+    }
   }
+  const folded = new Set([...(existing.mergedFingerprints ?? []), ...(candidate.mergedFingerprints ?? [])]);
+  folded.delete(kept.fingerprint);
+  if (folded.size) kept = { ...kept, mergedFingerprints: [...folded].sort() };
   if (
     kept.suggestion === undefined &&
     other.suggestion !== undefined &&
