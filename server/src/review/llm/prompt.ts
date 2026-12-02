@@ -314,7 +314,7 @@ export function verifyUserPrompt(
 
 export const DUPLICATES_SYSTEM_PROMPT = `You compare findings that several passes of an automated code review reported near each other in one file. Different passes describe things in their own words, so one problem can appear more than once.
 
-Group findings that report the same root cause: one fix would resolve all of them, even if one names where the flaw is and another where it shows. Leave apart findings that describe different flaws, even on the same lines or in the same function, and findings where you are unsure.
+Group findings that report the same root cause: one fix would resolve all of them, even if one names where the flaw is and another where it shows. Leave apart findings that describe different flaws, even on the same lines or in the same function, and findings where you are unsure. A report that a flaw has no test or no documentation is not the same root cause as the flaw itself.
 
 Rules:
 - Return groups of indices, each with at least two findings. Leave a finding that repeats nothing out of every group.

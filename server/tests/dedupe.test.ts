@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import { resolveConfig } from "../src/review/config/resolve.ts";
 import type { Finding } from "../src/review/core/models.ts";
 import { duplicatesUserPrompt } from "../src/review/llm/prompt.ts";
+import { repairDuplicatesOutput } from "../src/review/llm/schemas.ts";
 import { DEDUPE_MAX_GROUP, candidateGroups, dedupeAcrossLenses } from "../src/review/validate/dedupeAcrossLenses.ts";
 import { mergeAcrossLenses } from "../src/review/validate/lensDedupe.ts";
+import { mergeDuplicate } from "../src/review/validate/validator.ts";
 import { fakeModel } from "./helpers/model.ts";
 
 const config = resolveConfig({}).config;
@@ -44,7 +46,7 @@ const callSite = finding({
   fingerprint: "c",
 });
 
-function run(findings: Finding[], respond: unknown) {
+function run(findings: Finding[], respond: unknown, maxFindings = config.review.maxFindings) {
   const lensed = mergeAcrossLenses(findings);
   const model = fakeModel({ finding_duplicates: respond });
   const result = dedupeAcrossLenses({
@@ -53,6 +55,7 @@ function run(findings: Finding[], respond: unknown) {
     generate: model.generate,
     config,
     concurrency: 2,
+    maxFindings,
   });
   return { result, requests: model.requests, lensed };
 }
@@ -78,6 +81,50 @@ describe("candidateGroups", () => {
     const far = (body: string) => finding({ reviewer: "naming", startLine: 300, endLine: 300, body, fingerprint: "f" });
     expect(candidateGroups([finding({ body: "Returns `null` here." }), far("Can be `null` too.")], own)).toEqual([]);
     expect(candidateGroups([finding({ body: "`decide` returns early." }), far("Calls `decide` late.")], own)).toHaveLength(1);
+  });
+
+  it("does not link reports on the file they are in", () => {
+    const far = (body: string) => finding({ reviewer: "naming", startLine: 300, endLine: 300, body, fingerprint: "f" });
+    expect(candidateGroups([finding({ body: "In `src/worker/run.ts` the claim is checked." }), far("`run.ts` retries forever.")], own)).toEqual([]);
+  });
+
+  it("never groups a missing-test report with a defect report", () => {
+    const gap = finding({ reviewer: "tests", category: "testing", title: "Nothing tests the overwrite", fingerprint: "t" });
+    expect(candidateGroups([general, gap], own)).toEqual([]);
+  });
+
+  it("splits a group too big for one call by nearness, so weak repeats are still compared", () => {
+    // Twelve far-apart findings that all name `shared()`: one group by name,
+    // too big for a call. The two weakest sit next to each other.
+    const spread = Array.from({ length: 10 }, (_, i) =>
+      finding({ reviewer: `p${i}`, startLine: 100 * (i + 1), endLine: 100 * (i + 1), severity: "major", body: "Calls `shared()`.", fingerprint: `s${i}` }),
+    );
+    const weakA = finding({ reviewer: "wa", startLine: 5000, endLine: 5000, severity: "info", body: "Calls `shared()`.", fingerprint: "wa" });
+    const weakB = finding({ reviewer: "wb", startLine: 5003, endLine: 5003, severity: "info", body: "Calls `shared()`.", fingerprint: "wb" });
+    const groups = candidateGroups([...spread, weakA, weakB], own);
+    expect(groups.every((group) => group.length <= DEDUPE_MAX_GROUP)).toBe(true);
+    expect(groups.map((group) => group.map((f) => f.fingerprint).sort())).toContainEqual(["wa", "wb"]);
+  });
+});
+
+describe("repairDuplicatesOutput", () => {
+  it("reads only whole numbers and digit strings as indices", () => {
+    expect(repairDuplicatesOutput({ groups: [[null, 2], ["", 3], [true, 1], [false, 0], ["1", 2], [1.5, 4], "x"] })).toEqual({
+      groups: [[2], [3], [1], [0], [1, 2], [4]],
+    });
+    expect(repairDuplicatesOutput({ groups: "none" })).toEqual({ groups: [] });
+  });
+});
+
+describe("mergeDuplicate", () => {
+  it("keeps the rule a weaker twin was reported under", () => {
+    const rule = finding({ source: "rule", ruleId: "no-overwrite", confidence: 0.85, fingerprint: "g" });
+    const specialist = finding({ reviewer: "naming", title: "Outcome is lost", confidence: 0.95, fingerprint: "n" });
+    for (const merged of [mergeDuplicate(rule, specialist), mergeDuplicate(specialist, rule)]) {
+      expect(merged).toMatchObject({ fingerprint: "n", reviewer: "naming", source: "rule", ruleId: "no-overwrite" });
+    }
+    expect(mergeDuplicate(specialist, finding({ confidence: 0.5 }))).toMatchObject({ source: "llm" });
+    expect(mergeDuplicate(specialist, finding({ confidence: 0.5 })).ruleId).toBeUndefined();
   });
 });
 
@@ -139,6 +186,38 @@ describe("dedupeAcrossLenses", () => {
     expect(deduped.findings.map((f) => f.fingerprint)).toEqual(["g"]);
     expect(deduped.findings[0]!.reviewer).toBeUndefined();
     expect(deduped.shared.size).toBe(0);
+  });
+
+  it("keeps a rule violation's rule when a stronger specialist report is kept", async () => {
+    const rule = finding({ source: "rule", ruleId: "no-overwrite", confidence: 0.85 });
+    const strong = finding({ reviewer: "naming", title: "Outcome is lost", body: "plain", confidence: 0.95, fingerprint: "n" });
+    const deduped = await run([rule, strong], { groups: [[0, 1]] }).result;
+    expect(deduped.findings).toHaveLength(1);
+    expect(deduped.findings[0]).toMatchObject({ fingerprint: "n", source: "rule", ruleId: "no-overwrite" });
+  });
+
+  it("never shows the model a missing-test report beside a defect, so it cannot merge them", async () => {
+    const gap = finding({ reviewer: "tests", category: "testing", startLine: 300, endLine: 300, title: "Nothing tests `decide`", fingerprint: "t" });
+    const other = finding({ reviewer: "naming", startLine: 140, endLine: 140, title: "Outcome is lost", body: "plain", fingerprint: "n" });
+    const { result, requests } = run([general, other, gap], { groups: [[0, 1, 2]] });
+    const deduped = await result;
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.prompt).not.toContain("Nothing tests");
+    expect(deduped.findings.map((f) => f.fingerprint).sort()).toEqual(["g", "t"]);
+  });
+
+  it("makes no call for a group ranked too far below max_findings to reach it", async () => {
+    // Three stronger findings from one pass, then a nearby pair from two.
+    const top = Array.from({ length: 4 }, (_, i) =>
+      finding({ severity: "critical", startLine: 1000 * (i + 1), endLine: 1000 * (i + 1), title: `Top ${i}`, body: "plain", fingerprint: `t${i}` }),
+    );
+    const pair = [general, naming];
+    const capped = run([...top, ...pair], { groups: [[0, 1]] }, 2);
+    expect((await capped.result).merged).toBe(0);
+    expect(capped.requests).toHaveLength(0);
+    const roomy = run([...top, ...pair], { groups: [[0, 1]] }, 3);
+    expect((await roomy.result).merged).toBe(1);
+    expect(roomy.requests).toHaveLength(1);
   });
 
   it("keeps every finding and warns when the call fails", async () => {

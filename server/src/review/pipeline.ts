@@ -491,6 +491,7 @@ export async function runReview(input: RunReviewInput, deps: ReviewDeps): Promis
     generate: deps.generate,
     config,
     concurrency: deps.concurrency ?? 3,
+    maxFindings: config.review.maxFindings,
   });
   if (deduped.merged > 0) validation.dropped.duplicate = (validation.dropped.duplicate ?? 0) + deduped.merged;
   usage.push(...deduped.usage);

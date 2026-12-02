@@ -341,11 +341,17 @@ export function capFindings(findings: Finding[], max: number): { findings: Findi
 // claim must not be dropped through its twin's. A suggestion the kept report
 // lacks (none given, or removed as a no-op) comes from its twin, but only on
 // the same lines: the fingerprint leaves lines out, and a suggestion replaces
-// exactly the lines it was written for. Also used for lens merges
-// (lensDedupe.ts), which run before the claim checks.
+// exactly the lines it was written for. A rule its twin was reported under
+// stays on the kept report, or the rule's severity floor (verify) and label
+// (markdown) would be lost to a stronger report from a pass that never named
+// it; the kept report's severity is already at least the twin's. Also used
+// for lens merges (lensDedupe.ts), which run before the claim checks.
 export function mergeDuplicate(existing: Finding, candidate: Finding): Finding {
   let kept = stronger(existing, candidate);
   const other = kept === existing ? candidate : existing;
+  if (other.source === "rule" && kept.source !== "rule" && other.ruleId) {
+    kept = { ...kept, source: "rule", ruleId: other.ruleId };
+  }
   if (
     kept.suggestion === undefined &&
     other.suggestion !== undefined &&

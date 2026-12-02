@@ -334,7 +334,8 @@ describe("runReview with deep review", () => {
         if (specialist === "naming") return { findings: [] };
         return { findings: [modelFinding()] };
       },
-      // Both reports sit on line 11, so the duplicate check compares them.
+      // Both reports sit on line 11, but a missing-test report is never
+      // compared with the bug it is about, so no duplicate check runs.
       finding_duplicates: { groups: [] },
     });
 
@@ -350,7 +351,7 @@ describe("runReview with deep review", () => {
 
     const passes = requests.filter((request) => request.schemaName === "code_review");
     expect(passes.map(specialistOf)).toEqual([undefined, "naming", "tests"]);
-    expect(requests.filter((request) => request.schemaName === "finding_duplicates")).toHaveLength(1);
+    expect(requests.filter((request) => request.schemaName === "finding_duplicates")).toHaveLength(0);
     // The first report comes before any pass finishes, then one per pass.
     expect(progress).toEqual([3, 3, 3, 3]);
     expect(result.status).toBe("completed");
@@ -585,6 +586,15 @@ describe("mergeAcrossLenses", () => {
     const different = mergeAcrossLenses([finding({ fingerprint: "g" }), finding({ reviewer: "tests", title: "c is computed from a stale value", fingerprint: "s" })]);
     expect(different.merged).toBe(0);
     expect([...different.contributors.get("s")!]).toEqual(["tests"]);
+  });
+
+  it("never merges a missing-test report into the bug it is about, however alike the titles", () => {
+    const gap = mergeAcrossLenses([
+      finding({ category: "logic", fingerprint: "g" }),
+      finding({ reviewer: "tests", category: "testing", title: "b overflows for large a has no test", fingerprint: "s" }),
+    ]);
+    expect(gap.merged).toBe(0);
+    expect(gap.findings.map((f) => f.fingerprint).sort()).toEqual(["g", "s"]);
   });
 
   it("keeps the general report on a tie and the stronger one otherwise", () => {

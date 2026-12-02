@@ -338,13 +338,19 @@ export function repairThreadAnswerOutput(raw: unknown): unknown {
 }
 
 // Anything unreadable becomes "no groups": a missed merge only leaves a
-// repeat, a wrong one would lose a finding.
+// repeat, a wrong one would lose a finding. Only whole numbers, or strings
+// of digits, count as indices: Number() reads null, "" and false as 0 and
+// true as 1, which would merge findings the model never grouped.
+function duplicateIndex(entry: unknown): number[] {
+  if (typeof entry === "number") return Number.isInteger(entry) ? [entry] : [];
+  if (typeof entry === "string" && /^\s*\d+\s*$/.test(entry)) return [Number(entry)];
+  return [];
+}
+
 export function repairDuplicatesOutput(raw: unknown): unknown {
   const groups = record(raw).groups;
   return {
-    groups: Array.isArray(groups)
-      ? groups.filter(Array.isArray).map((group: unknown[]) => group.map(Number).filter(Number.isInteger))
-      : [],
+    groups: Array.isArray(groups) ? groups.filter(Array.isArray).map((group: unknown[]) => group.flatMap(duplicateIndex)) : [],
   };
 }
 

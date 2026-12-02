@@ -923,9 +923,13 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   model, one call per group, which merges those describing one root cause.
   Reports from one pass are still never merged, the stronger report is kept,
   and a failed check keeps them all with a warning. The call's usage is filed
-  under `verify`, and it runs even when `review.verify` is off. A merged report
-  keeps its claim only if both reports made one, so a refuted claim no longer
-  drops a problem its twin reported without one.
+  under `verify`, and it runs for custom reviewers too and even when
+  `review.verify` is off; groups ranked too far below `max_findings` to reach
+  it are not checked. A missing-test, docs or style report is never merged
+  with a report of another category. A merged report keeps its claim only if
+  both reports made one, so a refuted claim no longer drops a problem its twin
+  reported without one, and it keeps the team rule either report was filed
+  under, so the rule's severity floor and label survive the merge.
 - An invalid **Max inline comments** value marks the Display tab with an error,
   as other fields do, instead of disabling save with no tab showing why.
 - Saving the global config or a repository's settings from a page loaded

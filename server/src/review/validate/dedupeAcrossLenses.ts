@@ -3,7 +3,7 @@ import { mapLimit } from "../core/mapLimit.ts";
 import type { Finding, LlmUsage } from "../core/models.ts";
 import { judgeDuplicates } from "../llm/dedupe.ts";
 import { errorMessage, failedUsage, spentBy, type Generate } from "../llm/providers.ts";
-import { mergeInto, sharedWithGeneral, type Contributors } from "./lensDedupe.ts";
+import { mergeableCategories, mergeInto, sharedWithGeneral, type Contributors } from "./lensDedupe.ts";
 import { compareFindings } from "./validator.ts";
 
 // How close (in lines) two reports from different passes must be before the
@@ -21,6 +21,8 @@ export interface DedupeInput {
   generate: Generate;
   config: Config;
   concurrency: number;
+  // review.max_findings: groups ranked far below it are not worth a call.
+  maxFindings: number;
 }
 
 export interface DedupeResult {
@@ -46,38 +48,58 @@ const COMMON_NAMES = new Set(["null", "undefined", "true", "false", "this", "sel
 const IDENTIFIER_LIKE = /^[A-Za-z_$][\w$.\/:-]*(\(\))?$/;
 
 // Identifiers a finding names in backticks: one report names the function at
-// fault, another its caller's line, and both name the function.
+// fault, another its caller's line, and both name the function. The finding's
+// own file is left out: most findings in a file name it, so it links nothing.
 function identifiers(finding: Finding): Set<string> {
+  const ownFile = new Set([finding.file, finding.file.split("/").pop()]);
   const text = `${finding.title}\n${finding.body}\n${finding.evidenceNote}`;
   const names = [...text.matchAll(/`([^`\n]{3,80})`/g)].map((match) => match[1]!.trim());
-  return new Set(names.filter((name) => name.length >= 3 && IDENTIFIER_LIKE.test(name) && !COMMON_NAMES.has(name)));
+  return new Set(names.filter((name) => name.length >= 3 && IDENTIFIER_LIKE.test(name) && !COMMON_NAMES.has(name) && !ownFile.has(name)));
 }
 
 function near(a: Finding, b: Finding): boolean {
   return a.startLine <= b.endLine + DEDUPE_LINE_WINDOW && b.startLine <= a.endLine + DEDUPE_LINE_WINDOW;
 }
 
-// Findings worth comparing: in one file, from passes that share none, and close
-// together or naming the same identifier. Grouped transitively, so three passes
-// reporting one problem are shown together. No group, no model call: a review
-// without extra passes never has one.
-export function candidateGroups(findings: Finding[], passesOf: (finding: Finding) => Passes): Finding[][] {
-  const parent = findings.map((_, i) => i);
+// Indices 0..count-1 grouped transitively by `linked`.
+function components(count: number, linked: (i: number, j: number) => boolean): number[][] {
+  const parent = Array.from({ length: count }, (_, i) => i);
   const root = (i: number): number => (parent[i] === i ? i : (parent[i] = root(parent[i]!)));
-  const names = findings.map(identifiers);
-  for (let i = 0; i < findings.length; i += 1) {
-    for (let j = i + 1; j < findings.length; j += 1) {
-      const a = findings[i]!;
-      const b = findings[j]!;
-      if (a.file !== b.file || !disjoint(passesOf(a), passesOf(b))) continue;
-      if (near(a, b) || [...names[i]!].some((name) => names[j]!.has(name))) parent[root(i)] = root(j);
-    }
+  for (let i = 0; i < count; i += 1) {
+    for (let j = i + 1; j < count; j += 1) if (linked(i, j)) parent[root(i)] = root(j);
   }
-  const components = new Map<number, Finding[]>();
-  findings.forEach((finding, i) => components.set(root(i), [...(components.get(root(i)) ?? []), finding]));
-  return [...components.values()]
-    .filter((group) => group.length > 1)
-    .map((group) => [...group].sort(compareFindings).slice(0, DEDUPE_MAX_GROUP));
+  const groups = new Map<number, number[]>();
+  for (let i = 0; i < count; i += 1) groups.set(root(i), [...(groups.get(root(i)) ?? []), i]);
+  return [...groups.values()];
+}
+
+// Findings worth comparing: in one file, from passes that share none, in
+// categories that could be one problem (mergeableCategories), and close
+// together or naming the same identifier. Grouped transitively, so three
+// passes reporting one problem are shown together. A group too big for one
+// call is regrouped on nearness alone, as shared names are what chain a busy
+// file into one group; only a group still too big after that is cut to its
+// strongest DEDUPE_MAX_GROUP. No group, no model call: a review without extra
+// passes never has one.
+export function candidateGroups(findings: Finding[], passesOf: (finding: Finding) => Passes): Finding[][] {
+  const names = findings.map(identifiers);
+  const comparable = (a: Finding, b: Finding): boolean =>
+    a.file === b.file && mergeableCategories(a.category, b.category) && disjoint(passesOf(a), passesOf(b));
+  const linked = components(findings.length, (i, j) => {
+    const a = findings[i]!;
+    const b = findings[j]!;
+    return comparable(a, b) && (near(a, b) || [...names[i]!].some((name) => names[j]!.has(name)));
+  });
+  return linked
+    .flatMap((indices) => {
+      if (indices.length <= DEDUPE_MAX_GROUP) return [indices];
+      const members = indices.map((i) => findings[i]!);
+      return components(members.length, (i, j) => comparable(members[i]!, members[j]!) && near(members[i]!, members[j]!)).map((sub) =>
+        sub.map((k) => indices[k]!),
+      );
+    })
+    .filter((indices) => indices.length > 1)
+    .map((indices) => indices.map((i) => findings[i]!).sort(compareFindings).slice(0, DEDUPE_MAX_GROUP));
 }
 
 // Merges the reports mergeAcrossLenses could not match by title: the model is
@@ -87,11 +109,16 @@ export function candidateGroups(findings: Finding[], passesOf: (finding: Finding
 // and the general pass keeps its report on a tie. A failed call keeps its
 // group as reported. It runs whatever review.verify says: it uses the verify
 // model and files its usage under verify, but merging repeats is not
-// verification.
+// verification. A group with no member among the first 2 * maxFindings is
+// skipped: a merge only removes a finding, so such a group could reach the
+// cap only after more than maxFindings merges above it, and checking it would
+// mostly pay for findings the cap drops anyway.
 export async function dedupeAcrossLenses(input: DedupeInput): Promise<DedupeResult> {
   const { findings, contributors } = input;
   const passesOf = (finding: Finding): Passes => contributors.get(finding.fingerprint) ?? new Set([finding.reviewer]);
-  const groups = candidateGroups(findings, passesOf);
+  const rank = new Map([...findings].sort(compareFindings).map((finding, i) => [finding, i]));
+  const reachable = 2 * input.maxFindings;
+  const groups = candidateGroups(findings, passesOf).filter((group) => group.some((finding) => rank.get(finding)! < reachable));
   const result: DedupeResult = { findings, merged: 0, shared: sharedWithGeneral(findings, findings.map(passesOf)), usage: [], warnings: [] };
   if (!groups.length) return result;
 
@@ -128,7 +155,14 @@ export async function dedupeAcrossLenses(input: DedupeInput): Promise<DedupeResu
       used.add(members[0]!);
       for (const i of members.slice(1)) {
         const index = findings.indexOf(group[i]!);
-        if (removed.has(findings[index]!) || !disjoint(passes[target]!, passes[index]!)) continue;
+        // Checked again so that no model answer can merge what
+        // candidateGroups keeps apart.
+        if (
+          removed.has(findings[index]!) ||
+          !disjoint(passes[target]!, passes[index]!) ||
+          !mergeableCategories(kept[target]!.category, kept[index]!.category)
+        )
+          continue;
         mergeInto(kept, passes, target, kept[index]!, passes[index]!);
         removed.add(findings[index]!);
         used.add(i);

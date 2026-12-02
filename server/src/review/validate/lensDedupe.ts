@@ -1,4 +1,5 @@
 import type { Finding } from "../core/models.ts";
+import type { Category } from "../core/severity.ts";
 import { compareFindings, mergeDuplicate } from "./validator.ts";
 
 // How much two titles must share (Jaccard over their words) before reports on
@@ -28,12 +29,25 @@ export function titleOverlap(a: string, b: string): number {
   return shared / (left.size + right.size - shared);
 }
 
-// The category is not compared: specialists file one flaw under different
-// categories (a `bug` from one pass is a `logic` finding from another), and
-// the overlapping lines and shared title words are what tell two bugs apart.
+// Categories that name something missing around a defect rather than the
+// defect itself: a report that a bug has no test shares the bug's words and
+// lines, but needs its own fix, so merging the two would lose one.
+const GAP_CATEGORIES: ReadonlySet<Category> = new Set(["testing", "docs", "style"]);
+
+// Whether two reports could be one problem by their categories. Defect
+// categories merge freely: specialists file one flaw under different ones (a
+// `bug` from one pass is a `logic` finding from another). A gap category
+// merges only with itself. Shared with the model step (dedupeAcrossLenses.ts).
+export function mergeableCategories(a: Category, b: Category): boolean {
+  return a === b || (!GAP_CATEGORIES.has(a) && !GAP_CATEGORIES.has(b));
+}
+
+// The overlapping lines and shared title words are what tell two defects
+// apart; the category only keeps a gap apart from the defect it is about.
 function sameProblem(a: Finding, b: Finding): boolean {
   return (
     a.file === b.file &&
+    mergeableCategories(a.category, b.category) &&
     a.startLine <= b.endLine &&
     b.startLine <= a.endLine &&
     titleOverlap(a.title, b.title) >= TITLE_OVERLAP
