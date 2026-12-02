@@ -814,7 +814,12 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   shared prefix is marked for caching when more than one lens reviews the
   chunk. Chunk sizing is unchanged. A deep review of a single-chunk change may
   take about one model call longer, since its general pass no longer runs
-  alongside the specialists.
+  alongside the specialists. Only native Anthropic connections receive the
+  lens part as a separate message part; every other provider still gets the
+  user message as one string. The lens part is wrapped in
+  `<pass_instructions>` tags that the system prompt names as the team's, and
+  the same tag is broken wherever it appears in the change's title,
+  description, diff, context or tool results, so a change cannot imitate it.
 
 - Replies on Sentryward's GitHub inline threads (questions and
   `/sentryward ignore`) now require push access by the commenter's

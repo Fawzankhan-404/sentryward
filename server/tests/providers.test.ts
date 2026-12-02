@@ -190,7 +190,7 @@ describe("createGenerate with an endpoint", () => {
     expect(body.system).toEqual([expect.objectContaining({ cache_control: { type: "ephemeral" } })]);
     expect(body.messages[0].content).toEqual([
       { type: "text", text: "p", cache_control: { type: "ephemeral" } },
-      { type: "text", text: "lens" },
+      { type: "text", text: "\n\nlens" },
     ]);
   });
 
@@ -202,7 +202,22 @@ describe("createGenerate with an endpoint", () => {
     await expect(generate({ ...request("anthropic/claude-sonnet-5-5"), promptSuffix: "lens" })).rejects.toThrow();
 
     expect(calls[0]!.body!).not.toContain("cache_control");
-    expect(JSON.parse(calls[0]!.body!).messages[0].content).toHaveLength(2);
+    // Nothing to mark, so prompt and suffix go as one text.
+    expect(JSON.parse(calls[0]!.body!).messages[0].content).toEqual([{ type: "text", text: "p\n\nlens" }]);
+  });
+
+  it("sends prompt and suffix as one string where no cache marker is read", async () => {
+    const { fetch, calls } = fetchStub([
+      streamRoute(/^http:\/\/ollama\.test\/v1\/chat\/completions$/, '{"ok":true}'),
+    ]);
+    vi.stubGlobal("fetch", fetch);
+
+    const generate = createGenerate({}, undefined, { ollama: "http://ollama.test/v1" });
+    await generate({ ...request("ollama/qwen3"), promptSuffix: "lens", cachePrefix: true });
+
+    const body = JSON.parse(calls[0]!.body!);
+    expect(body.messages.find((m: { role: string }) => m.role === "user").content).toBe("p\n\nlens");
+    expect(calls[0]!.body!).not.toContain("cache_control");
   });
 
   it("uses an Ollama credential host through chat completions without a key", async () => {

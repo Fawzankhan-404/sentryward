@@ -99,12 +99,15 @@ export function createGenerateAgentic(
         model: resolved.model,
         // Every step re-sends the conversation, so the fixed head of it (the
         // instructions and the diff) is marked for Anthropic's prompt cache.
-        // Other providers ignore the marker or cache on their own. The prompt
-        // ends a breakpoint of its own, before the lens's suffix, so the other
-        // lenses over this chunk read it too (system, prompt and suffix use
-        // three of Anthropic's four breakpoints).
+        // Other providers ignore the marker or cache on their own, so only
+        // Anthropic gets the user message in parts; the rest get one string.
+        // The prompt ends a breakpoint of its own, before the lens's suffix,
+        // so the other lenses over this chunk read it too (system, prompt and
+        // suffix use three of Anthropic's four breakpoints).
         system: { role: "system", content: request.system, providerOptions: CACHED },
-        messages: [userMessage(request.prompt, request.promptSuffix, true, true)],
+        messages: [
+          userMessage(request.prompt, request.promptSuffix, provider === "anthropic" ? { prompt: true, suffix: true } : undefined),
+        ],
         tools,
         ...settings,
         stopWhen: [stepCountIs(request.maxSteps), hasToolCall(REPORT_TOOL)],
