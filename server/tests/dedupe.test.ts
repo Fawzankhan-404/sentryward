@@ -4,7 +4,7 @@ import type { Finding } from "../src/review/core/models.ts";
 import { duplicatesUserPrompt } from "../src/review/llm/prompt.ts";
 import { repairDuplicatesOutput } from "../src/review/llm/schemas.ts";
 import { DEDUPE_MAX_GROUP, candidateGroups, dedupeAcrossLenses } from "../src/review/validate/dedupeAcrossLenses.ts";
-import { mergeAcrossLenses } from "../src/review/validate/lensDedupe.ts";
+import { collapseFingerprints, mergeAcrossLenses } from "../src/review/validate/lensDedupe.ts";
 import { fingerprint } from "../src/review/core/fingerprint.ts";
 import { demoteFinding, mergeDuplicate } from "../src/review/validate/validator.ts";
 import { makeChangeSet } from "./helpers/changeSet.ts";
@@ -354,6 +354,53 @@ describe("merged fingerprints", () => {
     // What the general pass's report is when it comes back undemoted, alone or merged.
     expect(merged!.fingerprint).toBe(real(general.title, "potential_issue"));
     expect(merged!.mergedFingerprints).toContain(real(general.title, "verification_needed"));
+  });
+
+  describe("a merge landing on another finding's fingerprint", () => {
+    const real = (title: string, kind: Finding["kind"]) => fingerprint({ file: general.file, category: "logic", kind, title });
+    // The general pass made one title twice in the file: demoted where the
+    // specialist also reported it, proven further down. Lifting the demoted
+    // report to the specialist's kind lands on the proven one's fingerprint.
+    const weak = finding({ kind: "verification_needed", fingerprint: real(general.title, "verification_needed") });
+    const elsewhere = finding({ startLine: 400, endLine: 402, body: "No names in common.", fingerprint: real(general.title, "potential_issue") });
+
+    it("folds the two into one when titles matched", () => {
+      const strong = finding({ ...invariants, title: "A running draft can overwrite a privacy decision already saved", fingerprint: "i" });
+      const merged = mergeAcrossLenses([weak, elsewhere, strong], config);
+      expect(merged.findings).toHaveLength(1);
+      expect(merged.merged).toBe(2);
+      const [kept] = merged.findings;
+      expect(kept!.fingerprint).toBe(real(general.title, "potential_issue"));
+      expect(kept!.mergedFingerprints).toContain(real(general.title, "verification_needed"));
+      expect([...merged.contributors.get(kept!.fingerprint)!]).toEqual(expect.arrayContaining([undefined, "invariants"]));
+    });
+
+    it("folds the two into one when the model merged them, with verification off", async () => {
+      const strong = finding({ ...naming, severity: "major", fingerprint: real(naming.title, "potential_issue") });
+      const off = { ...config, review: { ...config.review, verify: "off" as const } };
+      const { result, requests } = run([weak, elsewhere, strong], { groups: [[0, 1]] }, config.review.maxFindings, off);
+      const deduped = await result;
+      // Only the two reports at line 137 were shown together.
+      expect(requests).toHaveLength(1);
+      expect(requests[0]!.prompt).not.toContain("No names in common.");
+      expect(deduped.findings.map((f) => f.fingerprint)).toEqual([real(general.title, "potential_issue")]);
+      expect(deduped.merged).toBe(2);
+      expect([...deduped.contributors.get(real(general.title, "potential_issue"))!]).toEqual(expect.arrayContaining([undefined, "naming"]));
+    });
+  });
+
+  it("collapses findings on one fingerprint as fingerprint duplicates, and leaves distinct ones alone", () => {
+    const kept = finding({ confidence: 0.95, mergedFingerprints: ["a"] });
+    const twin = finding({ startLine: 400, endLine: 400, source: "rule", ruleId: "no-overwrite", confidence: 0.5, mergedFingerprints: ["b"] });
+    const collapsed = collapseFingerprints([kept, twin], [new Set([undefined]), new Set(["naming"])], config);
+    expect(collapsed.merged).toBe(1);
+    expect(collapsed.findings).toEqual([expect.objectContaining({ confidence: 0.95, source: "rule", ruleId: "no-overwrite", mergedFingerprints: ["a", "b"] })]);
+    expect([...collapsed.passes[0]!]).toEqual([undefined, "naming"]);
+
+    const distinct = [general, naming];
+    const untouched = collapseFingerprints(distinct, [new Set([undefined]), new Set(["naming"])], config);
+    expect(untouched.merged).toBe(0);
+    expect(untouched.findings).toEqual(distinct);
   });
 
   it("leaves an unmerged finding without them", () => {

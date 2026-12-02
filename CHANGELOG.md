@@ -953,7 +953,10 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   reviewer behind it that has room, so a merge between two reviewers is no
   longer dropped while one of them could have published it. A merged
   finding's fingerprint follows the kind it shows, and dismissing it also
-  covers a merged-in report that later comes back demoted.
+  covers a merged-in report that later comes back demoted. A merge that lands
+  on the fingerprint of another finding folds the two into one, so a review
+  never reports two findings under one fingerprint (which failed the findings
+  sync for that run when verification was off).
 - An invalid **Max inline comments** value marks the Display tab with an error,
   as other fields do, instead of disabling save with no tab showing why.
 - Saving the global config or a repository's settings from a page loaded

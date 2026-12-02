@@ -3,7 +3,7 @@ import { mapLimit } from "../core/mapLimit.ts";
 import type { Finding, LlmUsage } from "../core/models.ts";
 import { judgeDuplicates } from "../llm/dedupe.ts";
 import { errorMessage, failedUsage, spentBy, type Generate } from "../llm/providers.ts";
-import { disjoint, mergeableCategories, mergeInto, type Contributors } from "./lensDedupe.ts";
+import { collapseFingerprints, disjoint, mergeableCategories, mergeInto, type Contributors } from "./lensDedupe.ts";
 import { compareFindings } from "./validator.ts";
 import { verifies } from "./verify.ts";
 
@@ -187,7 +187,15 @@ export async function dedupeAcrossLenses(input: DedupeInput): Promise<DedupeResu
     result.warnings.push(`Duplicate check failed for ${count}, kept as reported: ${failures[0]}`);
   }
   const survivors = kept.flatMap((finding, i) => (removed.has(findings[i]!) ? [] : [{ finding, passes: passes[i]! }]));
-  result.findings = survivors.map((entry) => entry.finding).sort(compareFindings);
-  result.contributors = new Map(survivors.map((entry) => [entry.finding.fingerprint, entry.passes]));
+  // A merge can land on the fingerprint of a finding outside its group.
+  const collapsed = collapseFingerprints(
+    survivors.map((entry) => entry.finding),
+    survivors.map((entry) => entry.passes),
+    input.config,
+  );
+  result.merged += collapsed.merged;
+  // Before sorting, which reorders the findings but not their passes.
+  result.contributors = new Map(collapsed.findings.map((finding, i) => [finding.fingerprint, collapsed.passes[i]!]));
+  result.findings = collapsed.findings.sort(compareFindings);
   return result;
 }

@@ -145,6 +145,40 @@ export function mergeInto(
   for (const pass of from) passes[index]!.add(pass);
 }
 
+// Folds findings a merge left on one fingerprint into one. mergeInto
+// recomputes the fingerprint for the kind a merged report shows, and that can
+// be the fingerprint of another finding still in the list: the general pass
+// may report one title twice in a file, once demoted, and a merge that lifts
+// the demoted one lands on the other. Two findings on one fingerprint would
+// fail the findings table's unique key in syncFindings, and the verifier only
+// collapses them when it has findings to check. Merged as validateFindings
+// merges fingerprint duplicates (mergeDuplicate), which never asks which
+// passes made them, as a fingerprint leaves lines out: they are one problem
+// by the same rule. `passes` is indexed like `findings`.
+export function collapseFingerprints(
+  findings: Finding[],
+  passes: Set<string | undefined>[],
+  config: Config,
+): { findings: Finding[]; passes: Set<string | undefined>[]; merged: number } {
+  const at = new Map<string, number>();
+  const kept: Finding[] = [];
+  const keptPasses: Set<string | undefined>[] = [];
+  let merged = 0;
+  findings.forEach((finding, i) => {
+    const index = at.get(finding.fingerprint);
+    if (index === undefined) {
+      at.set(finding.fingerprint, kept.length);
+      kept.push(finding);
+      keptPasses.push(new Set(passes[i]!));
+      return;
+    }
+    kept[index] = mergeDuplicate(kept[index]!, finding, config);
+    for (const pass of passes[i]!) keptPasses[index]!.add(pass);
+    merged += 1;
+  });
+  return { findings: kept, passes: keptPasses, merged };
+}
+
 // The title and category a finding's fingerprint was computed from.
 function fingerprintSource(finding: Finding): NonNullable<Finding["anchor"]> {
   return finding.anchor ?? { title: finding.title, category: finding.category };
@@ -188,7 +222,8 @@ export function mergeAcrossLenses(
     mergeInto(kept, passes, index, finding, from, config);
     merged += 1;
   }
-  // Both before sorting, which reorders `kept` but not `passes`.
-  const contributors: Contributors = new Map(kept.map((finding, i) => [finding.fingerprint, passes[i]!]));
-  return { findings: kept.sort(compareFindings), merged, contributors };
+  const collapsed = collapseFingerprints(kept, passes, config);
+  // Both before sorting, which reorders the findings but not their passes.
+  const contributors: Contributors = new Map(collapsed.findings.map((finding, i) => [finding.fingerprint, collapsed.passes[i]!]));
+  return { findings: collapsed.findings.sort(compareFindings), merged: merged + collapsed.merged, contributors };
 }
