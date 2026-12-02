@@ -50,6 +50,7 @@ async function seedIgnored(overrides: {
   title: string;
   ignoreReason: "false_positive" | "intentional" | "fix_later" | "not_specified";
   ignoreNote?: string;
+  mergedFingerprints?: string[];
 }) {
   await prisma.finding.create({
     data: {
@@ -60,6 +61,7 @@ async function seedIgnored(overrides: {
       ignoredAt: new Date(),
       ignoreReason: overrides.ignoreReason,
       ignoreNote: overrides.ignoreNote,
+      mergedFingerprints: overrides.mergedFingerprints,
       title: overrides.title,
       file: "src/app.ts",
       startLine: 11,
@@ -522,6 +524,28 @@ describe("runJob", () => {
   it("never reposts a finding this team dismissed on the same change", async () => {
     const job = await claimedJob();
     await seedIgnored({ number: 42, fingerprint: DEFAULT_FINGERPRINT, title: "b overflows for large a", ignoreReason: "false_positive" });
+    const { runDeps, published } = deps({}, { code_review: { findings: [modelFinding()] }, walkthrough: WALKTHROUGH });
+
+    await runJob(job, runDeps);
+
+    expect(published.inline).toHaveLength(0);
+    const stored = await prisma.reviewJob.findUniqueOrThrow({ where: { id: job.id } });
+    const result = stored.result as { findings: unknown[]; validation: { dropped: Record<string, number> } };
+    expect(result.findings).toHaveLength(0);
+    expect(result.validation.dropped.previously_ignored).toBe(1);
+  });
+
+  it("never reposts a report merged into a finding this team dismissed", async () => {
+    const job = await claimedJob();
+    // The dismissed finding was a merge kept under another pass's fingerprint;
+    // this run's report was folded into it, so it is dismissed too.
+    await seedIgnored({
+      number: 42,
+      fingerprint: "aaaa000000000000",
+      title: "b can overflow",
+      ignoreReason: "false_positive",
+      mergedFingerprints: [DEFAULT_FINGERPRINT],
+    });
     const { runDeps, published } = deps({}, { code_review: { findings: [modelFinding()] }, walkthrough: WALKTHROUGH });
 
     await runJob(job, runDeps);

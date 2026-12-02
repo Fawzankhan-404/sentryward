@@ -581,6 +581,11 @@ model Finding {
   repositoryId  String           @map("repository_id") @db.Uuid
   number        Int
   fingerprint   String
+  // Fingerprints of the reports a cross-pass merge folded into this finding
+  // (Finding.mergedFingerprints), unioned over every run that reported it.
+  // Dismissing the finding suppresses these too: the next run drops the
+  // dismissed report before any merge, and its twin would come back alone.
+  mergedFingerprints String[]   @default([]) @map("merged_fingerprints")
   state         FindingState     @default(open)
   lifecycle     FindingLifecycle @default(new)
   // Snapshot from the latest run that reported it, so lists never load results.

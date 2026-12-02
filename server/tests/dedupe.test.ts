@@ -5,7 +5,9 @@ import { duplicatesUserPrompt } from "../src/review/llm/prompt.ts";
 import { repairDuplicatesOutput } from "../src/review/llm/schemas.ts";
 import { DEDUPE_MAX_GROUP, candidateGroups, dedupeAcrossLenses } from "../src/review/validate/dedupeAcrossLenses.ts";
 import { mergeAcrossLenses } from "../src/review/validate/lensDedupe.ts";
-import { mergeDuplicate } from "../src/review/validate/validator.ts";
+import { fingerprint } from "../src/review/core/fingerprint.ts";
+import { demoteFinding, mergeDuplicate } from "../src/review/validate/validator.ts";
+import { makeChangeSet } from "./helpers/changeSet.ts";
 import { fakeModel } from "./helpers/model.ts";
 
 const config = resolveConfig({}).config;
@@ -91,6 +93,11 @@ describe("candidateGroups", () => {
   it("never groups a missing-test report with a defect report", () => {
     const gap = finding({ reviewer: "tests", category: "testing", title: "Nothing tests the overwrite", fingerprint: "t" });
     expect(candidateGroups([general, gap], own)).toEqual([]);
+  });
+
+  it("never groups a maintainability report with a defect report", () => {
+    const refactor = finding({ reviewer: "maintainability", category: "maintainability", title: "The draft overwrite check is duplicated", fingerprint: "m" });
+    expect(candidateGroups([general, refactor], own)).toEqual([]);
   });
 
   it("splits a group too big for one call by nearness, so weak repeats are still compared", () => {
@@ -290,5 +297,46 @@ describe("dedupeAcrossLenses", () => {
     expect(deduped.findings).toHaveLength(2);
     expect(deduped.merged).toBe(0);
     expect(deduped.warnings).toEqual(["Duplicate check failed for 1 group, kept as reported: model down"]);
+  });
+});
+
+// What a dismissal and a demotion need from a merge (lensDedupe.ts mergeInto).
+describe("merged fingerprints", () => {
+  it("records the folded fingerprints of a title merge, never the kept one", () => {
+    const twin = finding({ reviewer: "naming", severity: "major", title: "A running draft can overwrite the privacy decision", fingerprint: "n" });
+    const merged = mergeAcrossLenses([general, twin]);
+    expect(merged.findings.map((f) => [f.fingerprint, f.mergedFingerprints])).toEqual([["g", ["n"]]]);
+  });
+
+  it("collects every fingerprint of a model merge, across both steps", async () => {
+    const deduped = await run([general, naming, invariants, callSite], { groups: [[0, 1, 2, 3]] }).result;
+    expect(deduped.findings.map((f) => [f.fingerprint, f.mergedFingerprints])).toEqual([["g", ["c", "i", "n"]]]);
+  });
+
+  it("leaves an unmerged finding without them", () => {
+    expect(mergeAcrossLenses([general]).findings[0]!.mergedFingerprints).toBeUndefined();
+  });
+
+  it("keeps a maintainability report apart from the bug it sits on", () => {
+    const refactor = finding({ reviewer: "maintainability", category: "maintainability", title: "A running draft can overwrite a privacy decision twice over", fingerprint: "m" });
+    expect(mergeAcrossLenses([general, refactor]).findings).toHaveLength(2);
+  });
+
+  it("demotes a merged finding under its anchor, not the words it shows", async () => {
+    const real = (title: string) => fingerprint({ file: general.file, category: "logic", kind: "potential_issue", title });
+    const anchored = finding({ fingerprint: real(general.title) });
+    const stronger = finding({ ...invariants, fingerprint: real(invariants.title) });
+    const [merged] = (await run([anchored, stronger], { groups: [[0, 1]] }).result).findings;
+    // The invariants report's words are shown under the general pass's fingerprint.
+    expect(merged!.title).toBe(invariants.title);
+    expect(merged!.anchor).toEqual({ title: general.title, category: "logic" });
+    const demoted = demoteFinding(merged!, makeChangeSet());
+    expect(demoted.fingerprint).toBe(fingerprint({ file: general.file, category: "logic", kind: "verification_needed", title: general.title }));
+  });
+
+  it("carries no anchor when the kept report's words match its fingerprint", async () => {
+    const strong = finding({ severity: "critical" });
+    const [merged] = (await run([strong, naming], { groups: [[0, 1]] }).result).findings;
+    expect(merged!.anchor).toBeUndefined();
   });
 });

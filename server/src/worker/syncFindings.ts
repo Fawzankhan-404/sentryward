@@ -226,7 +226,7 @@ export async function syncFindings({ repositoryId, number, jobId, author, result
   await prisma.$transaction(async (tx) => {
     const existing = await tx.finding.findMany({
       where: { repositoryId, number },
-      select: { id: true, confidence: true, ...KNOWN_FINDING },
+      select: { id: true, confidence: true, mergedFingerprints: true, ...KNOWN_FINDING },
     });
     const known = new Map(existing.map((row) => [row.fingerprint, row]));
     // The worker worked the lifecycle out before publishing and the summary
@@ -270,6 +270,10 @@ export async function syncFindings({ repositoryId, number, jobId, author, result
       // violation it found; tool and pattern rule findings carry a fixed one.
       const reportedConfidence = finding.source === "llm" || (finding.source === "rule" && finding.model) ? finding.confidence : null;
       const confidence = row?.confidence ?? reportedConfidence;
+      // Unioned, never replaced: a later run that reports the finding without
+      // merging must not forget a twin a dismissal has to suppress (runJob),
+      // and that holds for an ignored row too.
+      const mergedFingerprints = [...new Set([...(row?.mergedFingerprints ?? []), ...(finding.mergedFingerprints ?? [])])].sort();
       if (!row) {
         // A finding that moved here from another file is the same problem, still open.
         await tx.finding.create({
@@ -277,6 +281,7 @@ export async function syncFindings({ repositoryId, number, jobId, author, result
             repositoryId,
             number,
             fingerprint: finding.fingerprint,
+            mergedFingerprints,
             ...snapshot,
             ...source,
             confidence,
@@ -286,15 +291,15 @@ export async function syncFindings({ repositoryId, number, jobId, author, result
       } else if (row.state === "resolved") {
         await tx.finding.update({
           where: { id: row.id },
-          data: { ...snapshot, ...source, confidence, state: "open", resolvedAt: null, lifecycle: "reopened" },
+          data: { ...snapshot, ...source, mergedFingerprints, confidence, state: "open", resolvedAt: null, lifecycle: "reopened" },
         });
       } else if (row.state === "ignored") {
         // The dismissal belongs to the run (and model) the user dismissed: a
         // later model repeating the finding must not take the blame for it,
         // and the details sheet keeps showing what was dismissed.
-        await tx.finding.update({ where: { id: row.id }, data: { ...snapshot, lifecycle: "still_open" } });
+        await tx.finding.update({ where: { id: row.id }, data: { ...snapshot, mergedFingerprints, lifecycle: "still_open" } });
       } else {
-        await tx.finding.update({ where: { id: row.id }, data: { ...snapshot, ...source, confidence, lifecycle: "still_open" } });
+        await tx.finding.update({ where: { id: row.id }, data: { ...snapshot, ...source, mergedFingerprints, confidence, lifecycle: "still_open" } });
       }
     }
 

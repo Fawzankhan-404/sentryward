@@ -633,7 +633,7 @@ async function runClaimedJob(job: ReviewJob, deps: RunJobDeps, progress: Progres
     const [sameChange, recent] = await Promise.all([
       prisma.finding.findMany({
         where: { repositoryId: repo.id, number: job.number, state: "ignored", ignoreReason: dismissed },
-        select: { fingerprint: true },
+        select: { fingerprint: true, mergedFingerprints: true },
       }),
       prisma.finding.findMany({
         where: { repositoryId: repo.id, state: "ignored", ignoreReason: dismissed },
@@ -642,7 +642,10 @@ async function runClaimedJob(job: ReviewJob, deps: RunJobDeps, progress: Progres
         select: { title: true, category: true, file: true, ignoreNote: true },
       }),
     ]);
-    ignoredFingerprints = new Set(sameChange.map((row) => row.fingerprint));
+    // A dismissed merged finding suppresses every report merged into it: the
+    // dismissed fingerprint alone is dropped before any merge, so its twin
+    // would come back with nothing to merge into.
+    ignoredFingerprints = new Set(sameChange.flatMap((row) => [row.fingerprint, ...row.mergedFingerprints]));
     rejectedFindings = recent.map((row) => ({
       title: row.title,
       category: row.category,

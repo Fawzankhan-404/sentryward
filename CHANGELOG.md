@@ -929,8 +929,14 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   `max_findings`, groups ranked too far below `max_findings` to reach it are
   not checked. A merged report keeps the general pass's fingerprint (or the
   lower of the two), so a rerun does not post it again, and a pass already
-  behind a finding never has a second report merged into it. A missing-test, docs or style report is never merged
-  with a report of another category. A merged report keeps its claim only if
+  behind a finding never has a second report merged into it. It keeps that
+  fingerprint when the verifier marks it uncertain too. The fingerprints merged
+  into a finding are stored with it (`findings.merged_fingerprints`), so
+  dismissing a merged finding also keeps every report merged into it from being
+  posted again on that change. The first review after upgrading may resolve
+  and repost a finding that an earlier run merged by title, once, as it now
+  keeps a different fingerprint. A missing-test, docs, style or
+  maintainability report is never merged with a report of another category. A merged report keeps its claim only if
   both reports made one, so a refuted claim no longer drops a problem its twin
   reported without one, and it keeps the team rule either report was filed
   under, so the rule's severity floor and label survive the merge.

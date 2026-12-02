@@ -106,6 +106,8 @@ function isUnprovenBlocker(finding: ModelFinding, severity: Finding["severity"])
 // blocking (see isBlocking), and never more severe than it was. Kind is part
 // of the fingerprint, so it and the bucket follow. Only model findings are
 // demoted, and their fingerprint leaves the rule id out (validateFindings).
+// A merged finding is fingerprinted from its anchor (lensDedupe.ts mergeInto),
+// not the report whose words it shows, as it was before demotion.
 export function demoteFinding(finding: Finding, changeSet: ChangeSet): Finding {
   const kind = "verification_needed";
   return {
@@ -114,9 +116,9 @@ export function demoteFinding(finding: Finding, changeSet: ChangeSet): Finding {
     kind,
     fingerprint: fingerprint({
       file: finding.file,
-      category: finding.category,
+      category: finding.anchor?.category ?? finding.category,
       kind,
-      title: finding.title,
+      title: finding.anchor?.title ?? finding.title,
     }),
     bucket: bucketFor({ file: finding.file, startLine: finding.startLine, kind }, changeSet),
   };

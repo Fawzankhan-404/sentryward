@@ -29,10 +29,11 @@ export function titleOverlap(a: string, b: string): number {
   return shared / (left.size + right.size - shared);
 }
 
-// Categories that name something missing around a defect rather than the
-// defect itself: a report that a bug has no test shares the bug's words and
-// lines, but needs its own fix, so merging the two would lose one.
-const GAP_CATEGORIES: ReadonlySet<Category> = new Set(["testing", "docs", "style"]);
+// Categories that name something around a defect rather than the defect
+// itself: a report that a bug has no test, or that its code is duplicated,
+// shares the bug's words and lines, but needs its own fix, so merging the two
+// would lose one.
+const GAP_CATEGORIES: ReadonlySet<Category> = new Set(["testing", "docs", "style", "maintainability"]);
 
 // Whether two reports could be one problem by their categories. Defect
 // categories merge freely: specialists file one flaw under different ones (a
@@ -84,13 +85,35 @@ export interface LensMerge {
 // lower of the two. Which report is stronger, and whether the model groups
 // them at all, can change from run to run; the general pass's report is the
 // one a rerun most likely makes again, alone or merged. So a rerun keeps the
-// finding's thread open instead of resolving it and posting the bug again,
-// and a dismissal recorded on the merged finding still matches.
+// finding's thread open instead of resolving it and posting the bug again.
+// Every other fingerprint folded in is kept in mergedFingerprints: the anchor
+// alone cannot carry a dismissal, as the next run drops the dismissed report
+// before any merge and its twin would come back on its own. `anchor` keeps
+// what the anchor fingerprint was computed from, for demoteFinding.
 export function mergeInto(kept: Finding[], passes: Set<string | undefined>[], index: number, finding: Finding, from: Set<string | undefined>): void {
   const current = kept[index]!;
   const anchor = anchorFingerprint(current.fingerprint, passes[index]!, finding.fingerprint, from);
-  kept[index] = { ...mergeDuplicate(current, finding), fingerprint: anchor };
+  const source = fingerprintSource(anchor === current.fingerprint ? current : finding);
+  const merged: Finding = { ...mergeDuplicate(current, finding), fingerprint: anchor };
+  const folded = new Set([
+    ...(current.mergedFingerprints ?? []),
+    ...(finding.mergedFingerprints ?? []),
+    current.fingerprint,
+    finding.fingerprint,
+  ]);
+  folded.delete(anchor);
+  const { anchor: _anchor, mergedFingerprints: _merged, ...rest } = merged;
+  kept[index] = {
+    ...rest,
+    ...(folded.size ? { mergedFingerprints: [...folded].sort() } : {}),
+    ...(source.title !== rest.title || source.category !== rest.category ? { anchor: source } : {}),
+  };
   for (const pass of from) passes[index]!.add(pass);
+}
+
+// The title and category a finding's fingerprint was computed from.
+function fingerprintSource(finding: Finding): NonNullable<Finding["anchor"]> {
+  return finding.anchor ?? { title: finding.title, category: finding.category };
 }
 
 function anchorFingerprint(a: string, aPasses: ReadonlySet<string | undefined>, b: string, bPasses: ReadonlySet<string | undefined>): string {
