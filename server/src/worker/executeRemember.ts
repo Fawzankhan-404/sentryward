@@ -72,7 +72,9 @@ export async function executeRemember(
     console.log(`[worker] handled remember request ${request.id}`);
   } catch (err) {
     console.error(`[worker] remember request ${request.id} failed: ${failureKind(err)}`);
-    await finishRemember(request.id, { status: "failed", error: err instanceof Error ? err.message : String(err) }, request.attempts).catch(
+    // Stored by kind too: the row outlives its text (blanked when suggestions
+    // are turned off), and a message could carry what the text held.
+    await finishRemember(request.id, { status: "failed", error: failureKind(err) }, request.attempts).catch(
       (failErr) => console.error(`[worker] could not record failure for remember request ${request.id}: ${failureKind(failErr)}`),
     );
   } finally {

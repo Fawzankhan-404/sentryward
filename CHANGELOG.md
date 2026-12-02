@@ -32,8 +32,11 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   (and, for folder or path-limited rules, the draft's paths) count as already
   covering it. Reviewers excluded from rule suggestions are excluded from the
   command too, and excluding one blanks their stored requests. The per-change
-  limit is decided as requests arrive, under a per-change lock. The model's
-  reason for declining is not kept.
+  limit is decided as requests arrive, under a per-change lock, and counts only
+  requests that go on to be drafted (not those recorded as turned off, excluded
+  or limited). NUL characters are dropped from a request rather than failing its
+  delivery, and a failed run is recorded by its error's kind, never its message.
+  The model's reason for declining is not kept.
 - Automatic approval. With `output.approval.enabled` on (**Approve clean
   reviews** on the Display tab, off by default) a clean review approves the
   PR/MR (a GitHub `APPROVE` review at the head commit, a GitLab approval pinned

@@ -1,6 +1,6 @@
 import { lockChange } from "../lib/changeLock.ts";
 import { prisma } from "../lib/prisma.ts";
-import { parseRememberCommand } from "../lib/webhook.ts";
+import { parseRememberCommand, withoutNul } from "../lib/webhook.ts";
 import { markersIn, REPLY_MARKER } from "../review/core/markers.ts";
 import { ruleHistoryCutoff } from "../worker/retention.ts";
 import { policyFor } from "./privacyPolicy.ts";
@@ -16,7 +16,9 @@ import { authoredAt } from "./reviewComments.ts";
 
 // Requests per change in a day, decided as they arrive (one at a time per
 // change, under a lock), so the order they arrived in decides which are
-// refused, however many deliveries race.
+// refused, however many deliveries race. Only requests that went on to be
+// drafted count: one recorded as turned off, excluded or limited never
+// reaches the model, and an excluded reviewer must not use up the change's.
 export const MAX_REQUESTS_PER_CHANGE = 5;
 export const REQUEST_WINDOW_MS = 24 * 60 * 60 * 1000;
 
@@ -51,7 +53,9 @@ export interface RememberRequestInput {
 // Records the request, or says why not. An outsider gets no reply, as for
 // "/sentryward review": answering would let anyone make the bot post.
 export async function recordRememberRequest(input: RememberRequestInput): Promise<WebhookOutcome> {
-  const { repo, number, commentId, actor, body } = input;
+  const { repo, number, commentId, actor } = input;
+  // NUL would make the insert fail on every redelivery (withoutNul).
+  const body = withoutNul(input.body);
   const text = parseRememberCommand(body);
   if (text === null) return { body: { outcome: "ignored" } };
   // Never act on its own comments: its replies quote the command.
@@ -86,6 +90,7 @@ export async function recordRememberRequest(input: RememberRequestInput): Promis
       SELECT count(*)::int AS recent FROM remember_requests
       WHERE repository_id = ${repo.id}::uuid AND number = ${number}
         AND created_at >= now() - ${REQUEST_WINDOW_MS / 1000} * interval '1 second'
+        AND (outcome IS NULL OR outcome NOT IN ('turned_off', 'excluded', 'limited'))
     `;
     const decided = !workspace?.enabled
       ? { outcome: "turned_off" }
@@ -104,7 +109,7 @@ export async function recordRememberRequest(input: RememberRequestInput): Promis
           number,
           commentId,
           threadId: input.threadId ?? null,
-          file: input.file ?? null,
+          file: input.file ? withoutNul(input.file) : null,
           actor,
           text: decided ? "" : text,
           createdAt,

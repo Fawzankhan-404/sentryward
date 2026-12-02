@@ -208,6 +208,8 @@ export async function runRemember(request: RememberRequest, deps: RunRememberDep
     }
   } catch (err) {
     // The outcome stands (a suggestion may exist): only the answer is retried.
+    // A forge error may be kept whole: it concerns posting the fixed answer,
+    // never the request's text.
     console.error("[worker] could not answer remember request %s on %s#%d", request.id, repo.fullPath, request.number, err);
     const error = `Could not post the answer: ${err instanceof Error ? err.message : String(err)}`;
     await retryRemember(request.id, request.attempts, error, env.WORKER_MAX_ATTEMPTS);

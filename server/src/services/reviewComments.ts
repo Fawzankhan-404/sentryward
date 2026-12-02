@@ -1,7 +1,7 @@
 import { Prisma } from "../generated/prisma/client.ts";
 import { prisma } from "../lib/prisma.ts";
 import { ForgeError } from "../review/forge/http.ts";
-import { REMEMBER_COMMAND, REVIEW_COMMAND } from "../lib/webhook.ts";
+import { REMEMBER_COMMAND, REVIEW_COMMAND, withoutNul } from "../lib/webhook.ts";
 import { markersIn, REPLY_MARKER } from "../review/core/markers.ts";
 import type { ThreadRoot } from "../review/forge/types.ts";
 import { ruleHistoryCutoff } from "../worker/retention.ts";
@@ -81,12 +81,6 @@ function isPermanent(err: unknown): boolean {
   // exception (a value the column cannot hold), 23 an integrity violation.
   const sqlState = (err.meta as { driverAdapterError?: { cause?: { code?: unknown } } } | undefined)?.driverAdapterError?.cause?.code;
   return typeof sqlState === "string" && /^2[23]/.test(sqlState);
-}
-
-// Postgres text cannot hold NUL, so a body or path carrying one would be
-// refused on every redelivery. It means nothing to a reader either.
-function withoutNul(text: string): string {
-  return text.replaceAll("\u0000", "");
 }
 
 // GitLab's note hooks have sent "2015-05-17 18:21:36 UTC" as well as ISO 8601;

@@ -211,6 +211,41 @@ describe("webhook intake", () => {
     expect(await prisma.rememberRequest.count()).toBe(1);
   });
 
+  it("drops NUL from a request and its file instead of failing the delivery", async () => {
+    await githubRepo();
+    await enable();
+    vi.stubGlobal("fetch", fetchStub([GH_TOKEN, ...ghRoles()]).fetch);
+
+    const issue = await sendGithub("issue_comment", issueComment(`/sentryward remember Never\u0000 call the database`));
+    const diff = await sendGithub("pull_request_review_comment", diffComment(`/sentryward remember ${CONVENTION}`, { path: "src/api/us\u0000ers.ts" }));
+
+    expect(issue.body.outcome).toBe("remember_queued");
+    expect(diff.body.outcome).toBe("remember_queued");
+    expect(await prisma.rememberRequest.findMany({ orderBy: { commentId: "asc" }, select: { text: true, file: true } })).toEqual([
+      { text: "Never call the database", file: null },
+      { text: CONVENTION, file: "src/api/users.ts" },
+    ]);
+  });
+
+  it("still queues the review when a comment carrying both commands holds NUL", async () => {
+    await githubRepo();
+    await enable();
+    vi.stubGlobal(
+      "fetch",
+      fetchStub([
+        GH_TOKEN,
+        ...ghRoles(),
+        { url: /\/repos\/acme\/web\/pulls\/42$/, body: { state: "open", title: "T", base: { sha: "b", ref: "main" }, head: { sha: "headnow" } } },
+      ]).fetch,
+    );
+
+    const res = await sendGithub("issue_comment", issueComment(`/sentryward review\n/sentryward remember Never\u0000 call the database`));
+
+    expect(res.body).toMatchObject({ outcome: "queued", remember: "remember_queued" });
+    expect(await prisma.reviewJob.count()).toBe(1);
+    expect(await prisma.rememberRequest.findMany({ select: { text: true } })).toEqual([{ text: "Never call the database" }]);
+  });
+
   it("answers a command on a diff line in its thread, and keeps it out of rule evidence and thread replies", async () => {
     const repo = await githubRepo();
     await enable();
@@ -352,6 +387,24 @@ describe("webhook intake", () => {
     const outcomes = (await prisma.rememberRequest.findMany({ select: { outcome: true } })).map((row) => row.outcome);
     expect(outcomes.filter((outcome) => outcome === null)).toHaveLength(5);
     expect(outcomes.filter((outcome) => outcome === "limited")).toHaveLength(1);
+  });
+
+  it("does not count requests that never reach the model toward the per-change limit", async () => {
+    await githubRepo();
+    await prisma.workspace.update({
+      where: { id: workspaceId },
+      data: { ruleSuggestionsEnabled: true, ruleSuggestionsExcludedReviewers: ["bob"], reviewSettings: { llm: { connection: "anthropic" } } },
+    });
+    vi.stubGlobal("fetch", fetchStub([GH_TOKEN, ...ghRoles({ alice: "write", bob: "write" })]).fetch);
+
+    for (let id = 511; id <= 515; id++) {
+      await sendGithub("issue_comment", issueComment(`/sentryward remember ${CONVENTION}`, "bob", id));
+    }
+    await sendGithub("issue_comment", issueComment(`/sentryward remember ${CONVENTION}`, "alice", 516));
+
+    const rows = await prisma.rememberRequest.findMany({ orderBy: { commentId: "asc" }, select: { actor: true, outcome: true } });
+    expect(rows.filter((row) => row.actor === "bob").map((row) => row.outcome)).toEqual(Array(5).fill("excluded"));
+    expect(rows.find((row) => row.actor === "alice")).toEqual({ actor: "alice", outcome: null });
   });
 
   it("queues requests from GitLab notes and diff notes, for developers only", async () => {
@@ -931,7 +984,7 @@ describe("worker", () => {
       20,
       20,
     );
-    expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "failed", outcome: null });
+    expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "failed", outcome: null, error: "RememberTimeout" });
     // Logged by class only: an error object may carry the request body.
     const logged = vi.mocked(console.error).mock.calls.flat();
     expect(logged.some((arg) => arg instanceof Error)).toBe(false);
@@ -943,6 +996,19 @@ describe("worker", () => {
     expect(await prisma.ruleSuggestion.count()).toBe(0);
     expect(forge.replyToThread).not.toHaveBeenCalled();
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "failed", outcome: null });
+  });
+
+  it("records a failed run by its error's kind, never its message", async () => {
+    const repo = await githubRepo();
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    await executeRemember(await queued(repo.id), async () => {
+      throw Object.assign(new Error(`Bad request: ${CONVENTION}`), { name: "APICallError", statusCode: 500 });
+    });
+
+    const row = (await prisma.rememberRequest.findFirst())!;
+    expect(row).toMatchObject({ status: "failed", error: "APICallError, status 500" });
+    expect(row.error).not.toContain(CONVENTION);
   });
 });
 

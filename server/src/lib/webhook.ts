@@ -24,6 +24,12 @@ export function parseReviewCommand(body: string): { focus: string | null; deep: 
   return { focus: normalizeFocus(REVIEW_FOCUS.exec(body)?.[1]), deep: REVIEW_DEEP.test(body) };
 }
 
+// Postgres text cannot hold NUL, so a body or path carrying one would be
+// refused on every redelivery. It means nothing to a reader either.
+export function withoutNul(text: string): string {
+  return text.replaceAll("\u0000", "");
+}
+
 // "/sentryward remember <convention>" at the start of any line of a comment,
 // on the change or on a diff line. Not "rememberx".
 export const REMEMBER_COMMAND = /^\/sentryward\s+remember\b/im;
