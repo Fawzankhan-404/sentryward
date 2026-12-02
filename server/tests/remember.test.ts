@@ -5,6 +5,7 @@ import { app } from "../src/app.ts";
 import type { RememberRequest } from "../src/generated/prisma/client.ts";
 import { encrypt } from "../src/lib/crypto.ts";
 import { prisma } from "../src/lib/prisma.ts";
+import { ForgeError } from "../src/review/forge/http.ts";
 import { parseRememberCommand, REMEMBER_COMMAND } from "../src/lib/webhook.ts";
 import type { Forge } from "../src/services/forge.ts";
 import { mergePolicy, OPEN_LAYER, policyFor } from "../src/services/privacyPolicy.ts";
@@ -138,6 +139,16 @@ describe("parseRememberCommand", () => {
     expect(parseRememberCommand("/sentryward remember")).toBe("");
     expect(parseRememberCommand("/sentryward rememberx this")).toBeNull();
     expect(parseRememberCommand("please /sentryward remember this")).toBeNull();
+    // A longer command name, and the two words split across lines, are not it.
+    expect(parseRememberCommand("/sentryward remember-me please")).toBeNull();
+    expect(parseRememberCommand("/sentryward remember.this")).toBeNull();
+    expect(parseRememberCommand("/sentryward\nremember this")).toBeNull();
+    // The convention may still start on the next line.
+    expect(parseRememberCommand("/sentryward remember\nUse the logger.")).toBe("Use the logger.");
+    // A colon or comma right after the command separates it, and is dropped.
+    expect(parseRememberCommand("/sentryward remember: Use the logger.")).toBe("Use the logger.");
+    expect(parseRememberCommand("/sentryward remember, Use the logger.")).toBe("Use the logger.");
+    expect(parseRememberCommand("/sentryward remember:")).toBe("");
     expect(REMEMBER_COMMAND.test("/sentryward review")).toBe(false);
   });
 
@@ -389,7 +400,7 @@ describe("webhook intake", () => {
     expect(outcomes.filter((outcome) => outcome === "limited")).toHaveLength(1);
   });
 
-  it("does not count requests that never reach the model toward the per-change limit", async () => {
+  it("does not count requests intake refused toward the per-change limit", async () => {
     await githubRepo();
     await prisma.workspace.update({
       where: { id: workspaceId },
@@ -405,6 +416,61 @@ describe("webhook intake", () => {
     const rows = await prisma.rememberRequest.findMany({ orderBy: { commentId: "asc" }, select: { actor: true, outcome: true } });
     expect(rows.filter((row) => row.actor === "bob").map((row) => row.outcome)).toEqual(Array(5).fill("excluded"));
     expect(rows.find((row) => row.actor === "alice")).toEqual({ actor: "alice", outcome: null });
+  });
+
+  it("counts requests by when they were admitted, not when their comment was written", async () => {
+    await githubRepo();
+    await enable();
+    vi.stubGlobal("fetch", fetchStub([GH_TOKEN, ...ghRoles()]).fetch);
+    // Late deliveries of comments written days ago, still inside retention.
+    const written = new Date(Date.now() - 3 * 86_400_000).toISOString();
+
+    for (let id = 521; id <= 526; id++) {
+      await sendGithub("issue_comment", issueComment(`/sentryward remember ${CONVENTION}`, "alice", id, { created_at: written }));
+    }
+
+    const rows = await prisma.rememberRequest.findMany({ orderBy: { commentId: "asc" }, select: { outcome: true, admittedAt: true } });
+    expect(rows.map((row) => row.outcome)).toEqual([null, null, null, null, null, "limited"]);
+    expect(rows[5]!.admittedAt).toBeNull();
+  });
+
+  it("stops counting requests admitted more than a day ago", async () => {
+    const repo = await githubRepo();
+    await enable();
+    vi.stubGlobal("fetch", fetchStub([GH_TOKEN, ...ghRoles()]).fetch);
+    const dayAndHourAgo = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    await prisma.rememberRequest.createMany({
+      data: Array.from({ length: 5 }, (_, i) => ({
+        repositoryId: repo.id, number: 42, commentId: String(531 + i), actor: "alice", text: "", status: "done" as const, outcome: "drafted", createdAt: dayAndHourAgo, admittedAt: dayAndHourAgo,
+      })),
+    });
+
+    expect((await sendGithub("issue_comment", issueComment(`/sentryward remember ${CONVENTION}`, "alice", 536))).body.outcome).toBe("remember_queued");
+
+    expect(await prisma.rememberRequest.findFirstOrThrow({ where: { commentId: "536" } })).toMatchObject({ outcome: null, text: CONVENTION });
+  });
+
+  it("counts admitted requests whatever the worker decided for them", async () => {
+    const repo = await githubRepo();
+    await enable();
+    vi.stubGlobal("fetch", fetchStub([GH_TOKEN, ...ghRoles()]).fetch);
+    const now = new Date();
+    // A model decline, the pending limit reached after the model call, and
+    // suggestions turned off mid-run: each was admitted, so each counts.
+    const decided = [
+      { outcome: "declined" },
+      { outcome: "declined" },
+      { outcome: "limited", reason: "This workspace has too many rules waiting for an admin; try again once some are reviewed." },
+      { outcome: "turned_off" },
+      { outcome: "blocked" },
+    ];
+    await prisma.rememberRequest.createMany({
+      data: decided.map((row, i) => ({ repositoryId: repo.id, number: 42, commentId: String(541 + i), actor: "alice", text: "", status: "done" as const, admittedAt: now, ...row })),
+    });
+
+    await sendGithub("issue_comment", issueComment(`/sentryward remember ${CONVENTION}`, "alice", 546));
+
+    expect(await prisma.rememberRequest.findFirstOrThrow({ where: { commentId: "546" } })).toMatchObject({ outcome: "limited", text: "" });
   });
 
   it("queues requests from GitLab notes and diff notes, for developers only", async () => {
@@ -803,6 +869,100 @@ describe("worker", () => {
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ outcome: "drafted" });
   });
 
+  it("lets a folder rule cover a draft for files inside it", async () => {
+    const repo = await githubRepo();
+    await enable();
+    await prisma.repository.update({
+      where: { id: repo.id },
+      data: {
+        followGlobal: false,
+        directories: [{ path: "packages/billing", settings: { rules: [{ id: "layering", description: "Do not call the database from a controller.", severity: "minor" }] } }],
+      },
+    });
+    const { runDeps } = deps(drafted({ paths: ["packages/billing/src/controllers/**"] }));
+
+    await runRemember(await queued(repo.id), runDeps);
+
+    expect(await prisma.ruleSuggestion.count()).toBe(0);
+    expect(await prisma.rememberRequest.findFirst()).toMatchObject({ outcome: "declined", reason: "an existing or pending rule already covers this one." });
+  });
+
+  it("shows the model where a path-limited rule applies", async () => {
+    const repo = await githubRepo();
+    await enable();
+    await prisma.repository.update({
+      where: { id: repo.id },
+      data: { followGlobal: false, settings: { rules: [{ id: "layering", description: "Do not call the database from a controller.", severity: "minor", paths: ["src/api/**"] }] } },
+    });
+    const { model, runDeps } = deps(drafted({ paths: [] }));
+
+    await runRemember(await queued(repo.id), runDeps);
+
+    expect(model.requests[0]!.prompt).toContain("- layering: Do not call the database from a controller. (only in: src/api/**)");
+    expect(model.requests[0]!.system).toContain('marked "only in"');
+    // Limited to src/api, it does not cover a draft for every file.
+    expect(await prisma.rememberRequest.findFirst()).toMatchObject({ outcome: "drafted" });
+  });
+
+  it("drops a request whose comment passed the retention period while queued", async () => {
+    const repo = await githubRepo();
+    await enable();
+    const { model, forge, runDeps } = deps(drafted(), {
+      policyFor: async () => mergePolicy({ ...OPEN_LAYER, retentionDays: 1, auditRetentionDays: null, retentionSource: null }, OPEN_LAYER),
+    });
+
+    await runRemember(await queued(repo.id, { createdAt: new Date(Date.now() - 2 * 86_400_000) }), runDeps);
+
+    expect(model.requests).toHaveLength(0);
+    expect(forge.replyToThread).not.toHaveBeenCalled();
+    expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "skipped", outcome: null, text: "", file: null, error: "Past the retention period" });
+  });
+
+  it("keeps the turned-off outcome saved during the model call when the model then declines", async () => {
+    const repo = await githubRepo();
+    await enable();
+    const { model, forge, runDeps } = deps({ reason: "Not a convention.", rule: null });
+    const generate: typeof model.generate = async (req) => {
+      const res = await request(app).put("/api/rule-suggestions/settings").set("Cookie", cookie).send({ enabled: false, minEvidence: 5, excludedReviewers: [] });
+      expect(res.status).toBe(200);
+      return model.generate(req);
+    };
+
+    await runRemember(await queued(repo.id), { ...runDeps, generateFor: () => generate });
+
+    expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "done", outcome: "turned_off", text: "" });
+    expect(forge.replyToThread.mock.calls[0]![2]).toContain("Rule suggestions are turned off");
+  });
+
+  it("does not post once the request is no longer this run's claim", async () => {
+    const repo = await githubRepo();
+    await enable();
+    const { forge, runDeps } = deps(drafted());
+    const claimed = await queued(repo.id, { outcome: "declined" });
+    // Recovered and claimed again by another worker meanwhile.
+    await prisma.rememberRequest.update({ where: { id: claimed.id }, data: { attempts: claimed.attempts + 1 } });
+
+    await runRemember(claimed, runDeps);
+
+    expect(forge.replyToThread).not.toHaveBeenCalled();
+    expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "running", replyId: null });
+  });
+
+  it("waits longest before retrying an answer the forge rate-limited", async () => {
+    const repo = await githubRepo();
+    await enable();
+    const failing = fakeForge({ replyToThread: async () => { throw new ForgeError(403, "API rate limit exceeded", { rateLimited: true }); } });
+    const { runDeps } = deps(drafted(), { adapterFor: () => failing.forge });
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const before = Date.now();
+
+    await runRemember(await queued(repo.id), runDeps);
+
+    const row = await prisma.rememberRequest.findFirstOrThrow();
+    expect(row).toMatchObject({ status: "queued", error: "Could not post the answer: Error, status 403, rate limited" });
+    expect(row.nextAttemptAt!.getTime()).toBeGreaterThanOrEqual(before + 15 * 60_000);
+  });
+
   it("answers an excluded reviewer without calling the model", async () => {
     const repo = await githubRepo();
     await enable();
@@ -813,7 +973,9 @@ describe("worker", () => {
     await runRemember(claimed, runDeps);
 
     expect(model.requests).toHaveLength(0);
-    expect(forge.replyToThread.mock.calls[0]![2]).toContain("does not take rule suggestions from this account");
+    // Generic: the change's readers are not told who the workspace excludes.
+    expect(forge.replyToThread.mock.calls[0]![2]).toContain("No rule was drafted from this request.");
+    expect(forge.replyToThread.mock.calls[0]![2]).not.toContain("account");
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "done", outcome: "excluded", text: "" });
   });
 
@@ -830,7 +992,9 @@ describe("worker", () => {
     await runRemember(await queued(repo.id), { ...runDeps, generateFor: () => generate });
 
     expect(await prisma.ruleSuggestion.count()).toBe(0);
-    expect(forge.replyToThread.mock.calls[0]![2]).toContain("does not take rule suggestions from this account");
+    // Generic: the change's readers are not told who the workspace excludes.
+    expect(forge.replyToThread.mock.calls[0]![2]).toContain("No rule was drafted from this request.");
+    expect(forge.replyToThread.mock.calls[0]![2]).not.toContain("account");
     expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "done", outcome: "excluded", text: "" });
   });
 
@@ -872,10 +1036,19 @@ describe("worker", () => {
     const first = deps(drafted(), { adapterFor: () => failing.forge });
     vi.spyOn(console, "error").mockImplementation(() => undefined);
 
+    const before = Date.now();
     await runRemember(await queued(repo.id), first.runDeps);
     const requeued = await prisma.rememberRequest.findFirstOrThrow();
     expect(requeued).toMatchObject({ status: "queued", outcome: "drafted", replyId: null, attempts: 1 });
-    expect(requeued.error).toContain("forge down");
+    // Stored and logged by kind only, as a failed run is.
+    expect(requeued.error).toBe("Could not post the answer: Error");
+    const logged = vi.mocked(console.error).mock.calls.flat();
+    expect(logged.some((arg) => arg instanceof Error)).toBe(false);
+    expect(logged.join(" ")).not.toContain("forge down");
+    // Not claimable again at once: it waits out a backoff first.
+    expect(requeued.nextAttemptAt!.getTime()).toBeGreaterThanOrEqual(before + 60_000);
+    expect(await claimNextRemember()).toBeNull();
+    await prisma.rememberRequest.update({ where: { id: requeued.id }, data: { nextAttemptAt: new Date(Date.now() - 1000) } });
 
     const second = deps(drafted());
     await runRemember((await claimNextRemember())!, second.runDeps);
@@ -899,8 +1072,7 @@ describe("worker", () => {
     await runRemember({ ...claimed, attempts: 3 }, runDeps);
 
     const row = await prisma.rememberRequest.findFirstOrThrow();
-    expect(row).toMatchObject({ status: "done", outcome: "drafted", replyId: null });
-    expect(row.error).toContain("forge down");
+    expect(row).toMatchObject({ status: "done", outcome: "drafted", replyId: null, error: "Could not post the answer: Error" });
     expect(await prisma.ruleSuggestion.count()).toBe(1);
   });
 
@@ -1009,6 +1181,11 @@ describe("worker", () => {
     const row = (await prisma.rememberRequest.findFirst())!;
     expect(row).toMatchObject({ status: "failed", error: "APICallError, status 500" });
     expect(row.error).not.toContain(CONVENTION);
+    // Nor logged: neither the error object nor its message.
+    const logged = vi.mocked(console.error).mock.calls.flat();
+    expect(logged.some((arg) => arg instanceof Error)).toBe(false);
+    expect(logged.join(" ")).not.toContain(CONVENTION);
+    expect(logged.join(" ")).toContain("APICallError, status 500");
   });
 });
 
@@ -1157,18 +1334,83 @@ describe("privacy", () => {
     expect(await prisma.rememberRequest.findMany({ select: { status: true, text: true, outcome: true } })).toEqual([{ status: "running", text: "", outcome: "turned_off" }]);
   });
 
-  it("retention deletes requests past the cutoff", async () => {
+  it("turning suggestions off keeps an outcome the worker decided while it waited, and still forgets the text", async () => {
+    const repo = await githubRepo();
+    await enable();
+    await prisma.rememberRequest.create({ data: { repositoryId: repo.id, number: 42, commentId: "1", actor: "alice", text: CONVENTION } });
+    // The worker decides the request while holding its row, so the turn-off's
+    // first update (undecided requests only) misses it and the second, which
+    // only blanks text, must catch it.
+    let releaseRow!: () => void;
+    const rowHeld = new Promise<void>((resolve) => (releaseRow = resolve));
+    let rowLocked!: () => void;
+    const locked = new Promise<void>((resolve) => (rowLocked = resolve));
+    const holder = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM remember_requests FOR UPDATE`;
+      rowLocked();
+      await rowHeld;
+      await tx.rememberRequest.updateMany({ data: { status: "running", attempts: 1, outcome: "declined" } });
+    });
+    await locked;
+
+    const turnOff = request(app).put("/api/rule-suggestions/settings").set("Cookie", cookie).send({ enabled: false, minEvidence: 5, excludedReviewers: [] }).then((res) => res);
+    await waitForRowLockWaiter();
+    releaseRow();
+    await holder;
+    const res = await turnOff;
+
+    expect(res.status).toBe(200);
+    expect(await prisma.rememberRequest.findMany({ select: { text: true, outcome: true } })).toEqual([{ text: "", outcome: "declined" }]);
+  });
+
+  it("retention forgets a request's words past the cutoff and keeps a receipt to the history window", async () => {
     const repo = await githubRepo();
     const old = new Date(Date.now() - 40 * 86_400_000);
+    const ancient = new Date(Date.now() - 100 * 86_400_000);
     await prisma.rememberRequest.createMany({
       data: [
-        { repositoryId: repo.id, number: 42, commentId: "1", actor: "alice", text: "old", status: "done", createdAt: old },
+        { repositoryId: repo.id, number: 42, commentId: "1", actor: "alice", file: "src/a.ts", text: "old", status: "done", outcome: "declined", createdAt: old },
         { repositoryId: repo.id, number: 42, commentId: "2", actor: "alice", text: "new", status: "done" },
+        { repositoryId: repo.id, number: 42, commentId: "3", actor: "alice", text: "", status: "done", outcome: "turned_off", createdAt: ancient },
       ],
     });
 
-    expect(await pruneRuleHistory(30, { workspaceIds: [workspaceId] })).toMatchObject({ comments: 1 });
-    expect(await prisma.rememberRequest.findMany({ select: { text: true } })).toEqual([{ text: "new" }]);
+    expect(await pruneRuleHistory(30, { workspaceIds: [workspaceId] })).toMatchObject({ comments: 2 });
+    expect(await prisma.rememberRequest.findMany({ orderBy: { commentId: "asc" }, select: { commentId: true, text: true, actor: true, file: true } })).toEqual([
+      { commentId: "1", text: "", actor: "", file: null },
+      { commentId: "2", text: "new", actor: "alice", file: null },
+    ]);
+    // A receipt is not counted again on the next pass.
+    expect(await pruneRuleHistory(30, { workspaceIds: [workspaceId] })).toMatchObject({ comments: 0 });
+  });
+
+  it("a redelivery of a comment whose words retention forgot stays a duplicate after retention is lengthened", async () => {
+    await githubRepo();
+    await enable();
+    vi.stubGlobal("fetch", fetchStub([GH_TOKEN, ...ghRoles()]).fetch);
+    const written = new Date(Date.now() - 40 * 86_400_000).toISOString();
+    // Retention ran with a 30-day period; the workspace's period is now the
+    // default (the 90-day window), under which intake accepts this comment.
+    await sendGithub("issue_comment", issueComment(`/sentryward remember ${CONVENTION}`, "alice", 501, { created_at: written }));
+    await prisma.rememberRequest.updateMany({ data: { status: "done" } });
+
+    await pruneRuleHistory(30, { workspaceIds: [workspaceId] });
+    const res = await sendGithub("issue_comment", issueComment(`/sentryward remember ${CONVENTION}`, "alice", 501, { created_at: written }));
+
+    expect(res.body.outcome).toBe("duplicate");
+    expect(await prisma.rememberRequest.findMany({ select: { text: true } })).toEqual([{ text: "" }]);
+  });
+
+  it("retention closes a request still waiting past the cutoff instead of leaving it blank in the queue", async () => {
+    const repo = await githubRepo();
+    await prisma.rememberRequest.create({
+      data: { repositoryId: repo.id, number: 42, commentId: "1", actor: "alice", text: CONVENTION, createdAt: new Date(Date.now() - 40 * 86_400_000) },
+    });
+
+    await pruneRuleHistory(30, { workspaceIds: [workspaceId] });
+
+    expect(await prisma.rememberRequest.findFirst()).toMatchObject({ status: "skipped", outcome: null, text: "", error: "Past the retention period" });
+    expect(await claimNextRemember()).toBeNull();
   });
 
   it("lists suggestions with their source", async () => {

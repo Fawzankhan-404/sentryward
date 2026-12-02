@@ -1,3 +1,4 @@
+import picomatch from "picomatch";
 import { directoryContains, ruleSchema, type Rule } from "../config/schema.ts";
 
 // Rule suggestions learned from review history (worker/ruleSuggestions.ts).
@@ -195,8 +196,19 @@ export function coversRule(rule: PathedRule, rules: readonly PathedRule[]): bool
   return rules.some((other) => {
     if (!sameRule(rule, other, false)) return false;
     if (!other.paths?.length) return true;
-    return !!rule.paths?.length && rule.paths.every((path) => other.paths!.includes(path));
+    return !!rule.paths?.length && rule.paths.every((path) => pathCovered(path, other.paths!));
   });
+}
+
+// Whether a draft's path lies within a rule's paths. A literal file path is
+// matched with the globs as the review engine matches files (rules.ts), so
+// "src/controllers/**" covers "src/controllers/users.ts". Whether one glob
+// contains another cannot be told reliably, so a glob only counts when the
+// rule names it as is: a miss leaves a duplicate for an admin, never drops a
+// request.
+function pathCovered(path: string, globs: readonly string[]): boolean {
+  if (globs.includes(path)) return true;
+  return !picomatch.scan(path).isGlob && picomatch(globs as string[], { dot: true })(path);
 }
 
 export interface DraftSuggestion {

@@ -31,8 +31,11 @@ export function withoutNul(text: string): string {
 }
 
 // "/sentryward remember <convention>" at the start of any line of a comment,
-// on the change or on a diff line. Not "rememberx".
-export const REMEMBER_COMMAND = /^\/sentryward\s+remember\b/im;
+// on the change or on a diff line. Both words on that line, and the command
+// ends at whitespace, a colon or comma ("remember: <convention>"), or the end
+// of the comment: not "rememberx", nor "remember-me" or "remember.this", which
+// `\b` would take with "-me" or ".this" as the convention.
+export const REMEMBER_COMMAND = /^\/sentryward[ \t]+remember(?=[\s:,]|$)/im;
 // Same cap as a rule's description (review/config/schema.ts ruleSchema).
 export const MAX_REMEMBER_CHARS = 1000;
 
@@ -42,7 +45,10 @@ export const MAX_REMEMBER_CHARS = 1000;
 export function parseRememberCommand(body: string): string | null {
   const match = REMEMBER_COMMAND.exec(body);
   if (!match) return null;
-  return capChars(body.slice(match.index + match[0].length).trim(), MAX_REMEMBER_CHARS).trim();
+  // One colon or comma right after the command only separates it from the
+  // convention, so it is not part of the text.
+  const rest = body.slice(match.index + match[0].length).replace(/^[:,]/, "");
+  return capChars(rest.trim(), MAX_REMEMBER_CHARS).trim();
 }
 
 // `slice` counts UTF-16 code units, so a cut can land between the halves of a

@@ -1,5 +1,6 @@
 import type { Prisma, RememberRequest } from "../generated/prisma/client.ts";
 import { prisma } from "../lib/prisma.ts";
+import { ForgeError } from "../review/forge/http.ts";
 
 // "/sentryward remember" requests (worker/runRemember.ts), claimed like thread
 // replies (replyQueue.ts): SKIP LOCKED so several workers never take one
@@ -14,7 +15,7 @@ export async function claimNextRemember(): Promise<RememberRequest | null> {
     SET status = 'running', locked_at = now(), attempts = attempts + 1
     WHERE id = (
       SELECT id FROM remember_requests
-      WHERE status = 'queued'
+      WHERE status = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= now())
       ORDER BY created_at
       FOR UPDATE SKIP LOCKED
       LIMIT 1
@@ -47,14 +48,34 @@ export async function finishRemember(
   });
 }
 
+// How long a reply that could not be posted waits before its next attempt
+// (attempts = the failed claim's count). Without a wait the poll loop would
+// claim it again at once and spend every attempt inside one outage or rate
+// limit window. A forge rate limit waits longest; ForgeError carries no
+// retry-after value to honour exactly.
+const RETRY_BACKOFF_MS = [60_000, 5 * 60_000];
+const RATE_LIMITED_RETRY_MS = 15 * 60_000;
+
+export function rememberRetryDelayMs(attempts: number, err: unknown): number {
+  if (err instanceof ForgeError && err.rateLimited) return RATE_LIMITED_RETRY_MS;
+  return RETRY_BACKOFF_MS[Math.min(Math.max(attempts, 1), RETRY_BACKOFF_MS.length) - 1]!;
+}
+
 // The answer could not be posted: back to the queue while attempts remain, so
-// the next claim posts it (the stored outcome means no second model call or
+// a later claim posts it (the stored outcome means no second model call or
 // suggestion), and done with the error once they run out.
-export async function retryRemember(id: string, attempts: number, error: string, maxAttempts: number): Promise<void> {
+export async function retryRemember(
+  id: string,
+  attempts: number,
+  error: string,
+  maxAttempts: number,
+  cause?: unknown,
+  now = new Date(),
+): Promise<void> {
   if (attempts < maxAttempts) {
     await prisma.rememberRequest.updateMany({
       where: { id, status: "running", attempts },
-      data: { status: "queued", error, lockedAt: null },
+      data: { status: "queued", error, lockedAt: null, nextAttemptAt: new Date(now.getTime() + rememberRetryDelayMs(attempts, cause)) },
     });
     return;
   }

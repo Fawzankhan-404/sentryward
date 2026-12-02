@@ -17,25 +17,34 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   and approve. Sentryward answers in the thread, or with a comment of its own,
   in fixed text saying whether a rule was drafted or why not (suggestions off,
   privacy settings, declined, or over the limits of 5 requests per change a day
-  and 20 pending per workspace); it never posts model output. An answer that
-  cannot be posted is retried. Suggestions record their source, and the Rule
-  suggestions page shows the request as their evidence. Requests are deleted
-  with stored review comments by retention; turning suggestions off blanks their
-  text (and strips it from suggestions) but keeps the rows, so a redelivered
-  webhook stays a no-op until retention removes them. A request being worked
-  on at that moment saves nothing. A comment older than the retention period
-  is not stored, and a command received while suggestions are off is recorded
-  without its text. A draft
+  and 20 pending per workspace); it never posts model output. Suggestions
+  record their source, and the Rule suggestions page shows the request as their
+  evidence. Retention removes a request's text, file and author with the stored
+  review comments, but keeps the text-free row to the 90-day history window, so
+  a redelivered webhook stays a no-op even after the retention period is
+  lengthened; turning suggestions off blanks their text (and strips it from
+  suggestions) and keeps the rows too. A request still queued past its cutoff
+  is closed without reaching the model. A request being worked on at that
+  moment saves nothing. A comment older than the retention period is not
+  stored, and a command received while suggestions are off is recorded without
+  its text. A draft
   matching an existing or pending rule is declined even if the model drafts it,
   and an invalid optional part of a draft (such as a bad pattern) is dropped
   without losing the rest. Only rules that apply to the request's repository
   (and, for folder or path-limited rules, the draft's paths) count as already
   covering it. Reviewers excluded from rule suggestions are excluded from the
-  command too, and excluding one blanks their stored requests. The per-change
-  limit is decided as requests arrive, under a per-change lock, and counts only
-  requests that go on to be drafted (not those recorded as turned off, excluded
-  or limited). NUL characters are dropped from a request rather than failing its
-  delivery, and a failed run is recorded by its error's kind, never its message.
+  command too (answered only that no rule was drafted), and excluding one
+  blanks their stored requests. The per-change limit is decided as requests
+  arrive, under a per-change lock, and counts every request admitted for
+  drafting, by when it was admitted, whatever the worker later decides (not
+  those intake refused as turned off, excluded or limited). The command must
+  be `/sentryward remember` on one line followed by whitespace, a colon or
+  comma (`/sentryward remember: <convention>`), or the end of the comment
+  (`/sentryward remember-me` is not it). An answer that cannot be posted is
+  retried after a backoff, and an outcome saved by turning suggestions off or
+  excluding the author is never replaced by the worker. NUL characters are
+  dropped from a request rather than failing its delivery, and a failed run is
+  recorded by its error's kind (noting a forge rate limit), never its message.
   The model's reason for declining is not kept.
 - Automatic approval. With `output.approval.enabled` on (**Approve clean
   reviews** on the Display tab, off by default) a clean review approves the

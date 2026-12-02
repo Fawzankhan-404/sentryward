@@ -15,8 +15,10 @@ import { auditedGenerate } from "../services/llmAudit.ts";
 import { policyFor, type EffectivePolicy } from "../services/privacyPolicy.ts";
 import { LIMIT_REASONS } from "../services/rememberRequests.ts";
 import { CLOSE_CHECK_INTERVAL_MS, watchForClose } from "./closeWatch.ts";
+import { failureKind } from "./failureKind.ts";
 import type { LlmCredentials } from "./llmEndpoint.ts";
 import { finishRemember, retryRemember } from "./rememberQueue.ts";
+import { ruleHistoryCutoff } from "./retention.ts";
 import { knownRules, workspaceSuggestModel } from "./ruleSuggestions.ts";
 
 // Drafts one "/sentryward remember <convention>" request into a pending rule
@@ -80,9 +82,12 @@ export function rememberAnswer(outcome: RememberOutcome, reason?: string | null)
         `It applies to reviews once approved on the [Rule suggestions](${suggestionsLink()}) page, where it can be edited first.`,
       ].join("\n");
     case "turned_off":
-      return "Rule suggestions are turned off for this workspace, so nothing was saved. A workspace admin can turn them on under Rule suggestions.";
+      return "Rule suggestions are turned off for this workspace, so the convention text was not kept and no rule was drafted. A workspace admin can turn them on under Rule suggestions.";
+    // Generic on purpose: the change is public to its readers, and which
+    // accounts a workspace excludes is an admin decision shown only on the
+    // dashboard.
     case "excluded":
-      return "This workspace does not take rule suggestions from this account, so nothing was saved.";
+      return "No rule was drafted from this request.";
     case "blocked":
       return "This workspace's privacy settings do not allow the model used for rule suggestions, so no rule was drafted.";
     case "limited":
@@ -134,12 +139,32 @@ class StaleRun extends Error {
 // was failed, or claimed again) must not decide over its successor. Turning
 // suggestions off, or excluding the author, is answered by forgetting the
 // words: the row stays for the reply and its idempotency, the text does not.
-async function decide(request: RememberRequest, outcome: RememberOutcome, reason?: string | null, db: Prisma.TransactionClient = prisma) {
+// Only the first decision stands: saving the settings decides an undecided
+// request (turned off or excluded) even while this claim runs, and a decline
+// reached afterwards must not replace that. The stored decision is returned,
+// so the answer posted is the one recorded.
+async function decide(
+  request: RememberRequest,
+  outcome: RememberOutcome,
+  reason?: string | null,
+  db: Prisma.TransactionClient = prisma,
+): Promise<{ outcome: RememberOutcome; reason?: string | null }> {
+  const claim = { id: request.id, status: "running" as const, attempts: request.attempts };
   const updated = await db.rememberRequest.updateMany({
-    where: { id: request.id, status: "running", attempts: request.attempts },
+    where: { ...claim, outcome: null },
     data: { outcome, reason: reason ?? null, ...(outcome === "turned_off" || outcome === "excluded" ? { text: "" } : {}) },
   });
-  if (updated.count === 0) throw new StaleRun();
+  if (updated.count > 0) return { outcome, reason };
+  const stored = await db.rememberRequest.findFirst({ where: claim, select: { outcome: true, reason: true } });
+  if (!stored?.outcome) throw new StaleRun();
+  return { outcome: stored.outcome as RememberOutcome, reason: stored.reason };
+}
+
+// Whether the request is still this claim's to answer. The run's own bound
+// aborts it, but stale-lock recovery only moves the row on, so this is read
+// before posting. A gap remains between this read and the forge call.
+async function stillClaimed(request: RememberRequest): Promise<boolean> {
+  return (await prisma.rememberRequest.count({ where: { id: request.id, status: "running", attempts: request.attempts } })) > 0;
 }
 
 function isExcluded(excluded: readonly string[], actor: string): boolean {
@@ -161,11 +186,12 @@ async function stillWanted(db: Prisma.TransactionClient, request: RememberReques
   return rows.length > 0;
 }
 
-// Handles one request. The outcome is stored before the answer is posted, so
-// a rerun (an answer that could not be posted, or a crash: see
-// rememberQueue.ts) only posts the answer: it never calls the model or saves a
-// suggestion twice. Anything thrown before then fails the request through the
-// worker with nothing posted.
+// Handles one request. The outcome is stored before the answer is posted.
+// Once it commits, a rerun (an answer that could not be posted, or a crash:
+// see rememberQueue.ts) only posts the answer; it neither calls the model nor
+// saves a suggestion again. A crash before the commit can repeat the model
+// call. Exceptions before an outcome is stored fail the request without
+// posting an answer.
 export async function runRemember(request: RememberRequest, deps: RunRememberDeps = defaultDeps, signal?: AbortSignal): Promise<void> {
   const repo = await loadRepo(request.repositoryId);
   if (!repo) throw new Error("The repository is no longer connected");
@@ -180,12 +206,15 @@ export async function runRemember(request: RememberRequest, deps: RunRememberDep
   let outcome = request.outcome as RememberOutcome | null;
   let reason: string | null | undefined = request.reason;
   if (!outcome) {
-    ({ outcome, reason } = await draft(request, repo, workspace, repository, deps, signal));
+    const decided = await draft(request, repo, workspace, repository, deps, signal);
+    if (decided === EXPIRED) return;
+    ({ outcome, reason } = decided);
   }
 
   // The last moment a timed-out run can stop: a forge call already in flight
   // takes no signal, so it cannot be recalled.
   signal?.throwIfAborted();
+  if (!(await stillClaimed(request))) return;
   const text = rememberAnswer(outcome, reason);
   const forge = deps.adapterFor(repo.connection);
   let replyId: string | null = null;
@@ -208,11 +237,11 @@ export async function runRemember(request: RememberRequest, deps: RunRememberDep
     }
   } catch (err) {
     // The outcome stands (a suggestion may exist): only the answer is retried.
-    // A forge error may be kept whole: it concerns posting the fixed answer,
-    // never the request's text.
-    console.error("[worker] could not answer remember request %s on %s#%d", request.id, repo.fullPath, request.number, err);
-    const error = `Could not post the answer: ${err instanceof Error ? err.message : String(err)}`;
-    await retryRemember(request.id, request.attempts, error, env.WORKER_MAX_ATTEMPTS);
+    // Logged and stored by kind, as executeRemember.ts does: the reply body is
+    // fixed, but the error is not, and the row outlives its text.
+    const kind = failureKind(err);
+    console.error(`[worker] could not answer remember request ${request.id}: ${kind}`);
+    await retryRemember(request.id, request.attempts, `Could not post the answer: ${kind}`, env.WORKER_MAX_ATTEMPTS, err);
     return;
   }
   await finishRemember(request.id, { status: "done", error: null, ...(replyId ? { replyId } : {}) }, request.attempts);
@@ -223,6 +252,10 @@ function loadRepo(id: string) {
   return prisma.repository.findUnique({ where: { id }, include: { connection: { include: { workspace: true } } } });
 }
 
+// A request whose comment passed the retention period while it was queued:
+// handled without an answer, as intake handles one that arrives that late.
+const EXPIRED = Symbol("expired");
+
 async function draft(
   request: RememberRequest,
   repo: RepoWithWorkspace,
@@ -230,12 +263,10 @@ async function draft(
   repository: string,
   deps: RunRememberDeps,
   signal?: AbortSignal,
-): Promise<{ outcome: RememberOutcome; reason?: string | null }> {
+): Promise<{ outcome: RememberOutcome; reason?: string | null } | typeof EXPIRED> {
   const workspaceId = workspace.id;
-  const settle = async (outcome: RememberOutcome, reason?: string | null, db: Prisma.TransactionClient = prisma) => {
-    await decide(request, outcome, reason, db);
-    return { outcome, reason };
-  };
+  const settle = (outcome: RememberOutcome, reason?: string | null, db: Prisma.TransactionClient = prisma) =>
+    decide(request, outcome, reason, db);
 
   // Why a request stopped being wanted during the run: its author was
   // excluded, or suggestions were turned off (also when turned back on since,
@@ -257,6 +288,17 @@ async function draft(
   if ((await pendingCommandSuggestions(prisma)) >= MAX_PENDING_COMMAND_SUGGESTIONS) return settle("limited", LIMIT_REASONS.pending);
 
   const policy = await deps.policyFor(workspaceId);
+  // The same cutoff intake applies: a shorter retention period set while the
+  // request waited (or a long queue) must not send words retention would
+  // delete. Its text goes now, without waiting for the next sweep.
+  if (request.createdAt < ruleHistoryCutoff(policy.retentionDays, new Date())) {
+    const expired = await prisma.rememberRequest.updateMany({
+      where: { id: request.id, status: "running", attempts: request.attempts, outcome: null },
+      data: { text: "", file: null, status: "skipped", error: "Past the retention period", lockedAt: null, finishedAt: new Date() },
+    });
+    if (expired.count === 0) throw new StaleRun();
+    return EXPIRED;
+  }
   const setup = await workspaceSuggestModel(workspaceId, workspace.reviewSettings, policy, deps);
   if ("blocked" in setup) {
     console.log("[worker] remember request %s blocked by its workspace's privacy policy: %s", request.id, setup.blocked);

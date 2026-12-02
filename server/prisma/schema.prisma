@@ -919,8 +919,10 @@ model RememberRequest {
   file         String?
   actor        String
   // What follows the command, as written: untrusted, only ever sent to a
-  // model as data. Deleted by retention like review comments, and blanked when
-  // suggestions are turned off or the author is excluded.
+  // model as data. Blanked (with file and actor) by retention like review
+  // comments are deleted, and blanked when suggestions are turned off or the
+  // author is excluded. The row itself stays until the longest history window
+  // (HISTORY_MS) as the comment's receipt, so a late redelivery is a duplicate.
   text         String
   status       RememberRequestStatus @default(queued)
   // drafted, turned_off, excluded, declined, blocked or limited, once decided.
@@ -938,12 +940,18 @@ model RememberRequest {
   // When the comment was written (by the forge's clock), so retention ages
   // the request as it ages review comments.
   createdAt    DateTime              @default(now()) @map("created_at") @db.Timestamptz
+  // When intake queued the request for drafting (by Sentryward's clock); null
+  // for one intake refused. The per-change limit counts these, so a delivery
+  // arriving long after its comment was written still counts.
+  admittedAt   DateTime?             @map("admitted_at") @db.Timestamptz
+  // A reply that could not be posted waits until then before the next claim.
+  nextAttemptAt DateTime?            @map("next_attempt_at") @db.Timestamptz
 
   repository Repository      @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
   suggestion RuleSuggestion? @relation(fields: [suggestionId], references: [id], onDelete: SetNull)
 
   @@unique([repositoryId, commentId])
-  @@index([repositoryId, number, createdAt])
+  @@index([repositoryId, number, admittedAt])
   @@index([status, createdAt])
   @@index([suggestionId])
   @@map("remember_requests")

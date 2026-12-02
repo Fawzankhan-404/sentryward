@@ -16,9 +16,14 @@ import { authoredAt } from "./reviewComments.ts";
 
 // Requests per change in a day, decided as they arrive (one at a time per
 // change, under a lock), so the order they arrived in decides which are
-// refused, however many deliveries race. Only requests that went on to be
-// drafted count: one recorded as turned off, excluded or limited never
-// reaches the model, and an excluded reviewer must not use up the change's.
+// refused, however many deliveries race. Every request admitted for drafting
+// counts, whatever the worker later decides (a decline, the pending limit,
+// suggestions turned off meanwhile), as each may have cost a model call. One
+// intake refused (turned off, excluded or limited) does not: an excluded
+// reviewer must not use up the change's. Counted by when it was admitted, not
+// by the forge's comment time, so a delivery arriving days after its comment
+// still counts; the window is measured on the same (app) clock that stamps
+// admitted_at, so drift between it and the database's cannot shift it.
 export const MAX_REQUESTS_PER_CHANGE = 5;
 export const REQUEST_WINDOW_MS = 24 * 60 * 60 * 1000;
 
@@ -89,8 +94,7 @@ export async function recordRememberRequest(input: RememberRequestInput): Promis
     const [{ recent }] = await tx.$queryRaw<[{ recent: number }]>`
       SELECT count(*)::int AS recent FROM remember_requests
       WHERE repository_id = ${repo.id}::uuid AND number = ${number}
-        AND created_at >= now() - ${REQUEST_WINDOW_MS / 1000} * interval '1 second'
-        AND (outcome IS NULL OR outcome NOT IN ('turned_off', 'excluded', 'limited'))
+        AND admitted_at >= ${now}::timestamptz - ${REQUEST_WINDOW_MS / 1000} * interval '1 second'
     `;
     const decided = !workspace?.enabled
       ? { outcome: "turned_off" }
@@ -100,8 +104,9 @@ export async function recordRememberRequest(input: RememberRequestInput): Promis
           ? { outcome: "limited", reason: LIMIT_REASONS.change }
           : null;
     // One row per forge comment: a redelivery inserts nothing while this row
-    // lasts. Turning suggestions off blanks it rather than deleting it, so it
-    // stays until retention, and the check above refuses anything older.
+    // lasts. Turning suggestions off, and retention, blank it rather than
+    // delete it; it is deleted only past the longest history window, and the
+    // check above refuses anything that old.
     return tx.rememberRequest.createMany({
       data: [
         {
@@ -113,6 +118,7 @@ export async function recordRememberRequest(input: RememberRequestInput): Promis
           actor,
           text: decided ? "" : text,
           createdAt,
+          admittedAt: decided ? null : now,
           ...(decided ?? {}),
         },
       ],

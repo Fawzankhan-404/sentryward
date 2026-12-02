@@ -172,7 +172,7 @@ Someone on the team asked Sentryward to remember a convention. Turn that one req
 Rules:
 - Decline (rule null, with a one-sentence reason addressed to the person) when the request is not a convention about code a reviewer could check: a question, a one-off remark about this change, praise, or something too vague to enforce.
 - Decline when the request only asks the reviewer to stop reporting something. A rule adds a check; it cannot silence findings.
-- Decline when an existing rule already covers it, naming that rule in the reason.
+- Decline when an existing rule already covers it, naming that rule in the reason. An existing rule marked "only in" applies only to those paths: it covers the request only if the request is limited to those paths too.
 - Decline when it matches a rule the team already rejected.
 - id: lowercase letters, digits, dots, dashes and underscores, at most 64 characters, describing the rule (e.g. no-raw-sql-in-handlers).
 - description: one imperative sentence first, then any detail. At most 1000 characters. Keep the requester's intent; do not widen or narrow it.
@@ -190,15 +190,27 @@ export interface RememberInput {
   repository: string;
   number: number;
   file?: string | null;
-  existingRules: Pick<Rule, "id" | "description">[];
+  // With their paths: a rule limited to some paths covers a request only
+  // there, which the model can only judge if it sees them.
+  existingRules: Pick<Rule, "id" | "description" | "paths">[];
   discarded: Pick<Rule, "id" | "description">[];
+}
+
+// Rule list entries with the paths a rule is limited to, if any.
+function scopedRuleList(rules: Pick<Rule, "id" | "description" | "paths">[]): string {
+  return rules
+    .map((rule) => {
+      const line = ruleList([rule]);
+      return rule.paths?.length ? `${line} (only in: ${rule.paths.join(", ")})` : line;
+    })
+    .join("\n");
 }
 
 export function rememberUserPrompt(input: RememberInput): string {
   const where = `${input.repository}#${input.number}${input.file ? ` (on ${input.file})` : ""}`;
   const sections = [`Request, posted on ${where}:\n${untrusted(input.text, MAX_EXCERPT_CHARS * 2)}`];
   if (input.existingRules.length) {
-    sections.push(`Existing rules:\n${untrusted(ruleList(input.existingRules), MAX_KNOWN_RULES_CHARS)}`);
+    sections.push(`Existing rules:\n${untrusted(scopedRuleList(input.existingRules), MAX_KNOWN_RULES_CHARS)}`);
   }
   if (input.discarded.length) {
     const discarded = input.discarded.map((rule) => ({ id: rule.id, description: firstSentence(rule.description) }));

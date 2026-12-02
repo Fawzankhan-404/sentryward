@@ -2022,7 +2022,10 @@ the change or on a diff line:
 ```
 
 - Everything after the command is the request, over several lines if needed,
-  up to 1000 characters. It is not stored as review-comment evidence.
+  up to 1000 characters. It is not stored as review-comment evidence. The
+  command is both words at the start of a line, followed by whitespace, a
+  colon or comma (`/sentryward remember: ...`, the separator is dropped), or
+  the end of the comment; `/sentryward remember-me` is not the command.
 - The worker drafts **one** rule from it with the workspace's review model,
   under its privacy restrictions (audit log purpose `rule_suggest`), and adds it
   as a pending suggestion for the repository it was asked on. Approving works as
@@ -2035,33 +2038,46 @@ the change or on a diff line:
   settings, the repository's own settings (unless it follows the global
   config), a folder's when every path of the draft is inside that folder, and
   pending suggestions for the repository or the global settings. A rule that is
-  itself limited to some paths only covers a draft limited to those paths. A different rule with a clashing id gets a `-2`, `-3`... suffix, and an
+  itself limited to some paths only covers a draft limited to those paths: a
+  file the draft names counts when the rule's globs match it, while a glob
+  counts only when the rule names the same glob. The model is shown those paths
+  too, so it does not decline a broader request as covered. A different rule
+  with a clashing id gets a `-2`, `-3`... suffix, and an
   invalid optional part (such as a pattern RE2 rejects) is dropped on its own,
   keeping the rest, such as its paths.
 - Sentryward answers in the diff thread, or with a comment of its own for a
   comment on the change. The answer is fixed text saying only whether a rule
-  was drafted or which kind of reason stopped it (suggestions off, an excluded
-  reviewer, privacy settings, a limit, or declined); it never quotes the model, since the model
+  was drafted or which kind of reason stopped it (suggestions off, privacy
+  settings, a limit, or declined); it never quotes the model, since the model
   saw rules from every repository in the workspace. The Rule suggestions page
   shows the drafted rule, a fixed rationale ("Requested with /sentryward
   remember.") and the request as its evidence. The model's own reason for
   declining is not stored at all. An answer that cannot be posted is
-  retried (up to `WORKER_MAX_ATTEMPTS`) without drafting again.
+  retried (up to `WORKER_MAX_ATTEMPTS`) without drafting again, after a
+  backoff (1 minute, then 5; 15 minutes when the forge rate-limited it).
   People without push access get no answer.
 - Limits: 5 requests per change a day, decided as each request arrives (one at
-  a time per change, so deliveries arriving together cannot get past it), and
-  20 command suggestions pending per workspace, counted again under a
+  a time per change, so deliveries arriving together cannot get past it). Every
+  request admitted for drafting counts, whatever the worker later decides,
+  counted by when Sentryward admitted it rather than when the comment was
+  written; requests refused on arrival (suggestions off, an excluded reviewer,
+  the limit itself) do not. A workspace may also hold at most 20 command
+  suggestions pending, counted again under a
   workspace lock when the suggestion is saved. A request over the per-change
   limit is recorded without its text.
 - Reviewers excluded from rule suggestions are excluded here too: their
-  command is recorded without its text and answered that the workspace does
-  not take suggestions from them. Excluding a reviewer later blanks their
+  command is recorded without its text and answered only that no rule was
+  drafted (which accounts are excluded is shown only on the dashboard). Excluding a reviewer later blanks their
   stored requests and strips them from the suggestions that quote them.
-- Requests are deleted with the stored review comments past the retention
-  cutoff, aged by when the comment was written. A comment already older than
-  that when it arrives (a late redelivery, say) is not stored. Turning
-  suggestions off blanks every request's text and strips it from suggestions,
-  as comment excerpts are, but keeps the rows until retention: each row is the
+- Past the retention cutoff (aged by when the comment was written) a request
+  loses its text, file and author along with the stored review comments, and
+  one still waiting is closed without an answer, as is one the worker reaches
+  after its cutoff. The text-free row stays until the 90-day history window, the
+  oldest comment intake ever accepts, so a redelivery stays a no-op even if the
+  retention period is lengthened. A comment already older than the cutoff when
+  it arrives (a late redelivery, say) is not stored. Turning suggestions off
+  blanks every request's text and strips it from suggestions, as comment
+  excerpts are, but keeps the rows: each row is the
   record that its comment was handled, so a redelivered webhook queues and
   posts nothing, even once suggestions are back on. A request not yet answered
   is answered that suggestions are off. A request the worker is running at

@@ -214,9 +214,10 @@ export async function saveRuleSuggestionSettings(req: Request, res: Response) {
       // Remember requests hold people's words as well, so every one loses its
       // text now. The rows stay: each is the only record that its forge
       // comment was handled, so a redelivered webhook inserts nothing (and
-      // posts nothing) while it lasts; retention deletes them later. One not
-      // yet decided is decided now as turned off, so the worker posts that
-      // answer rather than reading the blank text as a bare command.
+      // posts nothing) while it lasts (retention keeps it, text-free, to the
+      // longest history window). One not yet decided is decided now as turned
+      // off, so the worker posts that answer rather than reading the blank
+      // text as a bare command.
       // A request the worker is running keeps going until its next check:
       // runRemember.ts checks the text before and during the model call and
       // again under lock before saving, so turning suggestions back on
@@ -239,8 +240,6 @@ export async function saveRuleSuggestionSettings(req: Request, res: Response) {
         select: { suggestionId: true },
         distinct: ["suggestionId"],
       });
-      await tx.reviewComment.deleteMany({ where });
-      if (cited.length) await stripCommentExcerpts(tx, workspaceId, cited.map((row) => row.suggestionId!));
       // Their "/sentryward remember" requests too, as turning suggestions off
       // does: the text goes, the row stays as the comment's receipt, and one
       // not yet decided is answered as excluded.
@@ -253,6 +252,20 @@ export async function saveRuleSuggestionSettings(req: Request, res: Response) {
         select: { suggestionId: true },
         distinct: ["suggestionId"],
       });
+      // Both groups of suggestions are locked together in id order before
+      // either strip: each strip alone locks in id order, but one after the
+      // other they would not, and retention's excerpt trim locks every
+      // suggestion it touches in a single id-ordered pass. The strips then
+      // re-lock rows already held, each keeping its own excerpt kinds.
+      const toStrip = [...new Set([...cited, ...requested].map((row) => row.suggestionId!))];
+      if (toStrip.length) {
+        await tx.$queryRaw`
+          SELECT id FROM rule_suggestions WHERE id = ANY(${toStrip}::uuid[]) AND workspace_id = ${workspaceId}::uuid
+          ORDER BY id FOR UPDATE
+        `;
+      }
+      await tx.reviewComment.deleteMany({ where });
+      if (cited.length) await stripCommentExcerpts(tx, workspaceId, cited.map((row) => row.suggestionId!));
       await tx.rememberRequest.updateMany({ where: { ...byActor, outcome: null }, data: { outcome: "excluded", text: "" } });
       await tx.rememberRequest.updateMany({ where: { ...byActor, text: { not: "" } }, data: { text: "" } });
       if (requested.length) {

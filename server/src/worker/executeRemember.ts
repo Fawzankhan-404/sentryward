@@ -1,4 +1,5 @@
 import type { RememberRequest } from "../generated/prisma/client.ts";
+import { failureKind } from "./failureKind.ts";
 import { finishRemember } from "./rememberQueue.ts";
 import { runRemember } from "./runRemember.ts";
 
@@ -18,18 +19,6 @@ class RememberTimeout extends Error {
   constructor() {
     super("Remember request exceeded the maximum run time");
   }
-}
-
-// What the log may say about a failure: its class and status, never its
-// message or other fields. A provider error keeps the request body (the
-// convention, the file and the workspace's rules), and a Prisma validation
-// error prints the arguments it was given.
-function failureKind(err: unknown): string {
-  if (!(err instanceof Error)) return typeof err;
-  const { statusCode, code } = err as { statusCode?: unknown; code?: unknown };
-  return [err.name, typeof statusCode === "number" ? `status ${statusCode}` : null, typeof code === "string" ? `code ${code}` : null]
-    .filter(Boolean)
-    .join(", ");
 }
 
 function after(ms: number): { done: Promise<typeof RUN_TIMEOUT>; clear: () => void } {
