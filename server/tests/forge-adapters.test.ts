@@ -356,6 +356,32 @@ describe("GitHubAdapter", () => {
     expect(gh.isSelfLogin("alice")).toBe(false);
   });
 
+  it("edits its own marked reply in a thread, or replies when there is none", async () => {
+    const MARK = "<!-- sentryward:remember=701 -->";
+    const comments = [
+      { id: 700, body: `root ${MARK}`, user: { login: "bot[bot]" } },
+      { id: 703, body: `someone else ${MARK}`, user: { login: "alice" }, in_reply_to_id: 700 },
+      { id: 704, body: "unmarked", user: { login: "bot[bot]" }, in_reply_to_id: 700 },
+      { id: 705, body: `other thread ${MARK}`, user: { login: "bot[bot]" }, in_reply_to_id: 800 },
+      { id: 706, body: `answer ${MARK}`, user: { login: "bot[bot]" }, in_reply_to_id: 700 },
+    ];
+    const stub = fetchStub([
+      { url: /\/repos\/acme\/web\/pulls\/42\/comments\?per_page=100$/, body: comments },
+      { method: "PATCH", url: /\/repos\/acme\/web\/pulls\/comments\/706$/, body: { id: 706 } },
+      { method: "POST", url: /\/repos\/acme\/web\/pulls\/42\/comments\/900\/replies$/, body: { id: 901 } },
+    ]);
+    const gh = new GitHubAdapter({ host: "github.com", token: async () => "tok", fetch: stub.fetch, selfLogin: "bot[bot]" });
+    const target = { project: "acme/web", number: 42 };
+
+    expect(await gh.upsertThreadReply(target, "700", MARK, `new ${MARK}`)).toBe("706");
+    expect(stub.calls.at(-1)).toMatchObject({ method: "PATCH" });
+    expect(JSON.parse(stub.calls.at(-1)!.body!)).toEqual({ body: `new ${MARK}` });
+
+    // Nothing marked in thread 900 (705 is in another thread, 703 is not ours).
+    expect(await gh.upsertThreadReply(target, "900", MARK, `new ${MARK}`)).toBe("901");
+    expect(stub.calls.at(-1)).toMatchObject({ method: "POST" });
+  });
+
   describe("getChangeDetails", () => {
     const PULL = /\/repos\/acme\/web\/pulls\/7$/;
     const user = (login: string) => ({ login, avatar_url: `https://a/${login}.png`, html_url: `https://github.com/${login}` });
@@ -1275,5 +1301,39 @@ describe("GitLabAdapter", () => {
     expect(await gl.getThreadRoot(target, "d1")).toEqual({ ownedBySelf: false, fingerprint: "0123456789abcdef" });
     expect(await gl.replyToThread(target, "d1", "Because.")).toBe("3");
     expect(JSON.parse(stub.calls.at(-1)!.body!)).toEqual({ body: "Because." });
+  });
+
+  it("edits its own marked note in a discussion, or replies when there is none", async () => {
+    const MARK = "<!-- sentryward:remember=701 -->";
+    const discussion = (id: string, notes: unknown[]) => ({ id, notes });
+    const stub = fetchStub([
+      {
+        url: /\/merge_requests\/7\/discussions\/d1$/,
+        body: discussion("d1", [
+          { id: 1, body: "finding", system: false, author: { username: "bot" } },
+          { id: 2, body: `quoted ${MARK}`, system: false, author: { username: "alice" } },
+          { id: 3, body: `answer ${MARK}`, system: false, author: { username: "bot" } },
+        ]),
+      },
+      {
+        url: /\/merge_requests\/7\/discussions\/d2$/,
+        body: discussion("d2", [
+          { id: 4, body: "finding", system: false, author: { username: "bot" } },
+          { id: 5, body: `changed ${MARK}`, system: true, author: { username: "bot" } },
+        ]),
+      },
+      { method: "PUT", url: /\/merge_requests\/7\/discussions\/d1\/notes\/3$/, body: { id: 3 } },
+      { method: "POST", url: /\/merge_requests\/7\/discussions\/d2\/notes$/, body: { id: 6 } },
+    ]);
+    const gl = new GitLabAdapter({ host: "gitlab.acme.com", token: async () => "glpat", fetch: stub.fetch, selfLogin: "bot" });
+    const target = { project: "team/app", number: 7 };
+
+    expect(await gl.upsertThreadReply(target, "d1", MARK, `new ${MARK}`)).toBe("3");
+    expect(stub.calls.at(-1)).toMatchObject({ method: "PUT" });
+    expect(JSON.parse(stub.calls.at(-1)!.body!)).toEqual({ body: `new ${MARK}` });
+
+    // A system note is never Sentryward's answer, even with the marker.
+    expect(await gl.upsertThreadReply(target, "d2", MARK, `new ${MARK}`)).toBe("6");
+    expect(stub.calls.at(-1)).toMatchObject({ method: "POST" });
   });
 });

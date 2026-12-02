@@ -17,6 +17,7 @@ const settings: SuggestionSettings = {
 const suggestion: RuleSuggestion = {
   id: "s-1",
   status: "pending",
+  source: "history",
   rule: { id: "db-in-repos", description: "Keep database calls in the repository layer.", severity: "minor", paths: ["src/billing/**"] },
   rationale: "Reviewers asked for it on several changes.",
   evidence: {
@@ -59,6 +60,44 @@ describe("Rule suggestions page", () => {
     expect(screen.queryByText("Move this query out")).not.toBeInTheDocument()
     await userEvent.click(screen.getByRole("button", { name: "Based on 2 comments across 2 changes" }))
     expect(screen.getByText("Move this query out")).toBeInTheDocument()
+  })
+
+  it("shows a /sentryward remember request as its evidence", async () => {
+    const requested: RuleSuggestion = {
+      ...suggestion,
+      id: "s-3",
+      source: "command",
+      rule: { ...suggestion.rule, id: "no-db-in-controllers" },
+      evidence: {
+        findingIds: [],
+        commentIds: [],
+        changes: 1,
+        excerpts: [{ kind: "request", repository: "github.com/acme/web", number: 42, file: "", text: "Never call the database from a controller" }],
+      },
+    }
+    mockApi({ ...base, [PENDING]: list([requested]) })
+    renderWithProviders(<App />, { route: "/rule-suggestions" })
+
+    expect(await screen.findByText("no-db-in-controllers")).toBeInTheDocument()
+    await userEvent.click(screen.getByRole("button", { name: "Requested with /sentryward remember on github.com/acme/web#42" }))
+    expect(screen.getByText("Request")).toBeInTheDocument()
+    expect(screen.getByText("Never call the database from a controller")).toBeInTheDocument()
+  })
+
+  it("shows a /sentryward remember suggestion whose request excerpt is gone", async () => {
+    const requested: RuleSuggestion = {
+      ...suggestion,
+      id: "s-4",
+      source: "command",
+      rule: { ...suggestion.rule, id: "no-db-in-controllers" },
+      evidence: { findingIds: [], commentIds: [], changes: 1, excerpts: [] },
+    }
+    mockApi({ ...base, [PENDING]: list([requested]) })
+    renderWithProviders(<App />, { route: "/rule-suggestions" })
+
+    expect(await screen.findByText("no-db-in-controllers")).toBeInTheDocument()
+    await userEvent.click(screen.getByRole("button", { name: "Requested with /sentryward remember" }))
+    expect(screen.getByText("No excerpts are stored for this suggestion.")).toBeInTheDocument()
   })
 
   it("loads older suggestions a page at a time", async () => {

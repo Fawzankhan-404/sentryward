@@ -3,7 +3,7 @@ import { env } from "../../config/env.ts";
 import { HttpError } from "../../lib/httpError.ts";
 import { once } from "../../lib/once.ts";
 import { prisma } from "../../lib/prisma.ts";
-import { parseJson, parseReviewCommand, REVIEW_COMMAND, safeEqual } from "../../lib/webhook.ts";
+import { parseJson, parseReviewCommand, REMEMBER_COMMAND, REVIEW_COMMAND, safeEqual } from "../../lib/webhook.ts";
 import type { ForgeConnection } from "../../generated/prisma/client.ts";
 import { GitHubAdapter } from "../../review/forge/github.ts";
 import type { GitHubApp } from "../../review/forge/githubApp.ts";
@@ -18,6 +18,7 @@ import {
 } from "../../worker/queue.ts";
 import { recordChangeState, recordChangeStateQuietly } from "../backlog.ts";
 import { getGitHubApp, githubConfigured } from "../githubApp.ts";
+import { recordRememberRequest } from "../rememberRequests.ts";
 import { recordReviewComment } from "../reviewComments.ts";
 import { recordThreadReply } from "../threadReplies.ts";
 import { withdrawOnRetarget } from "./retarget.ts";
@@ -116,13 +117,45 @@ function isPullRequestPush(event: string | undefined, payload: GitHubPayload): b
   return event === "pull_request" && PR_ACTIONS.has(payload.action ?? "");
 }
 
-function isReviewCommand(event: string | undefined, payload: GitHubPayload): boolean {
+function isPullRequestComment(event: string | undefined, payload: GitHubPayload, command: RegExp): boolean {
   return (
     event === "issue_comment" &&
     payload.action === "created" &&
     Boolean(payload.issue?.pull_request) &&
-    REVIEW_COMMAND.test(payload.comment?.body ?? "")
+    command.test(payload.comment?.body ?? "")
   );
+}
+
+function isReviewCommand(event: string | undefined, payload: GitHubPayload): boolean {
+  return isPullRequestComment(event, payload, REVIEW_COMMAND);
+}
+
+function isRememberCommand(event: string | undefined, payload: GitHubPayload): boolean {
+  return isPullRequestComment(event, payload, REMEMBER_COMMAND);
+}
+
+// Thrown by commandPermission when the lookup failed for a reason a
+// redelivery could fix, so the delivery fails instead of refusing the command.
+class PermissionLookupFailed extends Error {}
+
+// Whether a commenter may push, for a comment command. Checked by repository
+// role, as for thread replies: author_association COLLABORATOR also covers
+// read and triage collaborators. A connection that may not read collaborator
+// permissions cannot show the commenter may push, so the command is refused
+// like an outsider's. Anything else (rate limit, forge down) throws
+// PermissionLookupFailed.
+async function commandPermission(forge: ReturnType<typeof adapterFor>, repo: RepoWithConnection, login: string | undefined, command: string): Promise<boolean> {
+  if (!login) return false;
+  try {
+    return await forge.canPush(repo.fullPath, login);
+  } catch (err) {
+    if (err instanceof ForgeError && err.status === 403 && !err.rateLimited) {
+      console.warn("[webhook] cannot read %s's permission on %s; refusing the %s command", login, repo.fullPath, command);
+      return false;
+    }
+    console.error("[webhook] permission lookup for the %s command on %s failed", command, repo.fullPath, err);
+    throw new PermissionLookupFailed();
+  }
 }
 
 // A new comment on a diff line: rule suggestion evidence when its workspace
@@ -155,6 +188,7 @@ export function isGithubReviewEvent(event: string | undefined, payload: GitHubPa
     isPullRequestRetarget(event, payload) ||
     isPullRequestClose(event, payload) ||
     isReviewCommand(event, payload) ||
+    isRememberCommand(event, payload) ||
     // Covers thread replies too.
     isDiffComment(event, payload)
   );
@@ -218,6 +252,31 @@ export async function handleGithubEvent(
     // collaborators from writers. One lookup per delivery serves both handlers.
     const login = comment.user?.login;
     const allowed = once(async () => (login ? forge.canPush(repo.fullPath, login) : false));
+    // A remember command is a request to the bot, not evidence or a question
+    // about a finding, so neither handler below sees it. A comment that starts
+    // a thread is that thread's root.
+    if (REMEMBER_COMMAND.test(comment.body ?? "")) {
+      try {
+        return await recordRememberRequest({
+          repo,
+          number,
+          // GitHub numbers review comments and issue comments in separate
+          // sequences, so one of each can share an id: namespaced, as both
+          // share the request's one-per-comment key.
+          commentId: `review:${comment.id}`,
+          threadId: threadId ?? String(comment.id),
+          file: comment.path,
+          actor: login,
+          body: comment.body ?? "",
+          createdAt: comment.created_at,
+          isSelf: comment.user?.type === "Bot",
+          allowed: () => commandPermission(forge, repo, login, "remember"),
+        });
+      } catch (err) {
+        if (err instanceof PermissionLookupFailed) return { status: 500, body: { outcome: "failed" } };
+        throw err;
+      }
+    }
     // Both handlers may need the thread's root; one forge call serves them.
     const threadRoot = threadId ? once(() => forge.getThreadRoot({ project: repo.fullPath, number }, threadId)) : undefined;
     const stored = await recordReviewComment({
@@ -261,40 +320,44 @@ export async function handleGithubEvent(
     return reply;
   }
 
-  // Only people who can already push may start a (billed) review. Checked by
-  // repository role, as for thread replies: author_association COLLABORATOR
-  // also covers read and triage collaborators.
+  // A comment on the pull request itself: a review command, a remember
+  // command, or both. Only people who can already push may start a (billed)
+  // review or ask for a team rule; one lookup serves both.
   const forge = adapterFor(repo.connection);
-  const login = payload.comment!.user?.login;
-  let allowed = false;
-  if (login) {
-    try {
-      allowed = await forge.canPush(repo.fullPath, login);
-    } catch (err) {
-      // A connection that may not read collaborator permissions cannot show
-      // the commenter may push, so the command is refused like an outsider's.
-      // Anything else (rate limit, forge down) fails the delivery cleanly so
-      // it can be redelivered.
-      if (err instanceof ForgeError && err.status === 403 && !err.rateLimited) {
-        console.warn("[webhook] cannot read %s's permission on %s; refusing the review command", login, repo.fullPath);
-      } else {
-        console.error("[webhook] permission lookup for the review command on %s failed", repo.fullPath, err);
-        return { status: 500, body: { outcome: "failed" } };
-      }
-    }
-  }
-  if (!allowed) return { body: { outcome: "not_allowed" } };
+  const comment = payload.comment!;
+  const login = comment.user?.login;
+  const allowed = once(() => commandPermission(forge, repo, login, isReviewCommand(event, payload) ? "review" : "remember"));
   const number = payload.issue!.number;
-  const head = await forge.getChangeHead(repo.fullPath, number);
-  const job = await enqueue({
-    repositoryId: repo.id,
-    number,
-    headSha: head.headSha,
-    trigger: "comment",
-    actor: payload.comment!.user?.login ?? payload.sender?.login,
-    ...parseReviewCommand(payload.comment!.body ?? ""),
-  });
-  return { body: { outcome: "queued", reviewId: job.id } };
+  try {
+    let remembered: WebhookOutcome | undefined;
+    if (isRememberCommand(event, payload) && comment.id) {
+      remembered = await recordRememberRequest({
+        repo,
+        number,
+        commentId: String(comment.id),
+        actor: login,
+        body: comment.body ?? "",
+        createdAt: comment.created_at,
+        isSelf: comment.user?.type === "Bot",
+        allowed,
+      });
+      if (!isReviewCommand(event, payload)) return remembered;
+    }
+    if (!(await allowed())) return { body: { outcome: "not_allowed" } };
+    const head = await forge.getChangeHead(repo.fullPath, number);
+    const job = await enqueue({
+      repositoryId: repo.id,
+      number,
+      headSha: head.headSha,
+      trigger: "comment",
+      actor: login ?? payload.sender?.login,
+      ...parseReviewCommand(comment.body ?? ""),
+    });
+    return { body: { outcome: "queued", reviewId: job.id, ...(remembered ? { remember: remembered.body.outcome } : {}) } };
+  } catch (err) {
+    if (err instanceof PermissionLookupFailed) return { status: 500, body: { outcome: "failed" } };
+    throw err;
+  }
 }
 
 // Brings the stored repositories in line with what a (re)attached installation

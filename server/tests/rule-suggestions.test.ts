@@ -6,6 +6,7 @@ import { encrypt } from "../src/lib/crypto.ts";
 import { prisma } from "../src/lib/prisma.ts";
 import {
   areaOf,
+  coversRule,
   normalizeTitle,
   preselect,
   storedEvidence,
@@ -565,6 +566,18 @@ describe("learning engine", () => {
     expect(normalizeTitle("Don't log the user's token")).toBe("don t log the user s token");
     expect(areaOf("src/billing/api/x.ts")).toBe("src/billing");
     expect(areaOf("README.md")).toBe(".");
+  });
+
+  it("covers a draft for a file inside an existing rule's globs, but not a different glob", () => {
+    const existing = { id: "no-db", description: "Do not call the database from a controller.", paths: ["src/controllers/**"] };
+    const draft = (paths?: string[]) => ({ id: "no-db-calls", description: "Do not call the database from a controller.", paths });
+    expect(coversRule(draft(["src/controllers/users.ts"]), [existing])).toBe(true);
+    expect(coversRule(draft(["src/controllers/**"]), [existing])).toBe(true);
+    // Glob containment is not established, so a narrower glob is kept.
+    expect(coversRule(draft(["src/controllers/admin/**"]), [existing])).toBe(false);
+    expect(coversRule(draft(["src/models/user.ts"]), [existing])).toBe(false);
+    expect(coversRule(draft(["src/controllers/users.ts", "src/models/user.ts"]), [existing])).toBe(false);
+    expect(coversRule(draft(undefined), [existing])).toBe(false);
   });
 
   it("selects only history that recurs across changes", () => {

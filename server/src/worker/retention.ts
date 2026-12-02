@@ -326,17 +326,12 @@ export async function pruneRuleHistory(
     createdAt: { lt: cutoff },
     ...(workspaceIds ? { repository: { connection: { workspaceId: { in: workspaceIds } } } } : {}),
   };
-  let comments = 0;
-  for (;;) {
-    const rows = await prisma.reviewComment.findMany({ where, select: { id: true }, take: batchSize });
-    if (rows.length) {
-      comments += (await prisma.reviewComment.deleteMany({ where: { id: { in: rows.map((row) => row.id) } } })).count;
-    }
-    if (rows.length < batchSize) break;
-  }
   const scope = workspaceIds ? Prisma.sql`AND workspace_id = ANY(${workspaceIds}::uuid[])` : Prisma.empty;
-  // Each excerpt by its source's time: a new suggestion may quote a comment or
-  // dismissal already near the cutoff. One stored without `at` falls back to
+  // Excerpts go first: reviewer exclusion and repository removal find the
+  // suggestions quoting a request through the request's row, so a sweep that
+  // failed after removing the rows would leave their words with no way to
+  // find them. Each excerpt by its source's time: a new suggestion may quote
+  // a comment or dismissal already near the cutoff. One stored without `at` falls back to
   // the suggestion's own age. The rows are locked in id order first, as the
   // settings save's excerpt strip does: two bulk UPDATEs locking the same rows
   // in different orders would deadlock. The result counts excerpts removed,
@@ -368,6 +363,63 @@ export async function pruneRuleHistory(
     `;
     return locked.reduce((sum, row) => sum + row.expired, 0);
   });
+  let comments = 0;
+  for (;;) {
+    const rows = await prisma.reviewComment.findMany({ where, select: { id: true }, take: batchSize });
+    if (rows.length) {
+      comments += (await prisma.reviewComment.deleteMany({ where: { id: { in: rows.map((row) => row.id) } } })).count;
+    }
+    if (rows.length < batchSize) break;
+  }
+  // "/sentryward remember" requests hold a person's words too, so those go
+  // with the comments and count with them. The row itself is the only record
+  // that its forge comment was handled, and intake accepts a late delivery of
+  // a comment up to the longest period (HISTORY_MS), so the row stays until
+  // then as a receipt without its text, file or author: lengthening the
+  // retention period must not let a redelivery queue it again. A running one
+  // is left to finish; the next pass takes it. Each write repeats the whole
+  // filter, so a request a worker claims between the read and the write is
+  // left alone too.
+  const inScope: Prisma.RememberRequestWhereInput = {
+    status: { not: "running" },
+    ...(workspaceIds ? { repository: { connection: { workspaceId: { in: workspaceIds } } } } : {}),
+  };
+  const receiptCutoff = ruleHistoryCutoff(null, now);
+  const expiredWhere: Prisma.RememberRequestWhereInput = { ...inScope, createdAt: { lt: receiptCutoff } };
+  for (;;) {
+    const rows = await prisma.rememberRequest.findMany({ where: expiredWhere, select: { id: true }, take: batchSize });
+    if (rows.length) {
+      comments += (await prisma.rememberRequest.deleteMany({ where: { ...expiredWhere, id: { in: rows.map((row) => row.id) } } })).count;
+    }
+    if (rows.length < batchSize) break;
+  }
+  // One still waiting to be drafted is closed rather than only blanked: the
+  // worker would read the blank text as a bare command and answer it. It gets
+  // no answer, as intake gives none to a delivery that arrives this late.
+  const waitingWhere: Prisma.RememberRequestWhereInput = { ...inScope, status: "queued", outcome: null, createdAt: { lt: cutoff } };
+  comments += (
+    await prisma.rememberRequest.updateMany({
+      where: waitingWhere,
+      data: { status: "skipped", error: "Past the retention period", text: "", actor: "", file: null, lockedAt: null, finishedAt: now },
+    })
+  ).count;
+  const wordsWhere: Prisma.RememberRequestWhereInput = {
+    ...inScope,
+    createdAt: { lt: cutoff },
+    OR: [{ text: { not: "" } }, { actor: { not: "" } }, { file: { not: null } }],
+  };
+  for (;;) {
+    const rows = await prisma.rememberRequest.findMany({ where: wordsWhere, select: { id: true }, take: batchSize });
+    if (rows.length) {
+      comments += (
+        await prisma.rememberRequest.updateMany({
+          where: { ...wordsWhere, id: { in: rows.map((row) => row.id) } },
+          data: { text: "", actor: "", file: null },
+        })
+      ).count;
+    }
+    if (rows.length < batchSize) break;
+  }
   return { comments, excerpts };
 }
 

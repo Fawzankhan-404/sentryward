@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react"
 import { Link } from "react-router"
-import { Check, ChevronRight, EyeOff, Loader2, MessageSquare, X } from "lucide-react"
+import { Check, ChevronRight, EyeOff, Loader2, MessageSquare, MessageSquarePlus, X } from "lucide-react"
 import { toast } from "sonner"
 import { SearchableSelect } from "@/components/SearchableSelect"
 import { Badge } from "@/components/ui/badge"
@@ -45,8 +45,22 @@ function plural(count: number, word: string) {
   return `${count} ${count === 1 ? word : `${word}s`}`
 }
 
-// "2 comments across 2 changes", "3 comments and 1 dismissed finding across 4 changes".
-function evidenceSummary(evidence: RuleSuggestion["evidence"]) {
+const EXCERPT_KIND = {
+  comment: { label: "Comment", icon: MessageSquare },
+  dismissal: { label: "Dismissed finding", icon: EyeOff },
+  request: { label: "Request", icon: MessageSquarePlus },
+} as const
+
+// "2 comments across 2 changes", "3 comments and 1 dismissed finding across 4
+// changes", or for a "/sentryward remember" command where it was asked.
+function evidenceSummary(suggestion: RuleSuggestion) {
+  const { evidence } = suggestion
+  if (suggestion.source === "command") {
+    const request = evidence.excerpts.find((excerpt) => excerpt.kind === "request")
+    return request
+      ? `Requested with /sentryward remember on ${request.repository}#${request.number}`
+      : "Requested with /sentryward remember"
+  }
   const parts = [
     evidence.commentIds.length ? plural(evidence.commentIds.length, "comment") : undefined,
     evidence.findingIds.length ? plural(evidence.findingIds.length, "dismissed finding") : undefined,
@@ -70,25 +84,29 @@ function Evidence({ suggestion }: { suggestion: RuleSuggestion }) {
       <CollapsibleTrigger asChild>
         <Button type="button" variant="ghost" size="sm" className="group -ml-2 h-auto w-fit py-1 text-muted-foreground">
           <ChevronRight className="transition-transform group-data-[state=open]:rotate-90" />
-          {evidenceSummary(evidence)}
+          {evidenceSummary(suggestion)}
         </Button>
       </CollapsibleTrigger>
       <CollapsibleContent>
         {evidence.excerpts.length > 0 ? (
           <ul className="flex flex-col gap-2">
             {evidence.excerpts.map((excerpt, index) => {
-              const Icon = excerpt.kind === "comment" ? MessageSquare : EyeOff
+              const { label, icon: Icon } = EXCERPT_KIND[excerpt.kind] ?? EXCERPT_KIND.comment
               return (
                 <li key={index} className="rounded-md border bg-muted/30 p-3">
                   <p className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-muted-foreground">
                     <Icon className="size-3.5" aria-hidden />
-                    <span>{excerpt.kind === "comment" ? "Comment" : "Dismissed finding"}</span>
+                    <span>{label}</span>
                     <span aria-hidden>·</span>
                     <span className="break-all">
                       {excerpt.repository}#{excerpt.number}
                     </span>
-                    <span aria-hidden>·</span>
-                    <code className="font-mono break-all">{excerpt.file}</code>
+                    {excerpt.file && (
+                      <>
+                        <span aria-hidden>·</span>
+                        <code className="font-mono break-all">{excerpt.file}</code>
+                      </>
+                    )}
                   </p>
                   <p className="mt-1.5 break-words whitespace-pre-wrap">{excerpt.text}</p>
                 </li>
@@ -96,7 +114,7 @@ function Evidence({ suggestion }: { suggestion: RuleSuggestion }) {
             })}
           </ul>
         ) : (
-          <p className="text-muted-foreground">The excerpts were removed by the workspace&apos;s retention period.</p>
+          <p className="text-muted-foreground">No excerpts are stored for this suggestion.</p>
         )}
       </CollapsibleContent>
     </Collapsible>

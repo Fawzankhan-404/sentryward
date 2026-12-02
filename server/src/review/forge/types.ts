@@ -277,6 +277,10 @@ export interface ForgeThreads {
   getThreadRoot(target: ThreadTarget, threadId: string): Promise<ThreadRoot | null>;
   // Posts a reply in an inline thread and returns the new comment's id.
   replyToThread(target: ThreadTarget, threadId: string, body: string): Promise<string>;
+  // Edits Sentryward's own reply in the thread that carries the hidden marker,
+  // or posts one when there is none, and returns its id. Neither forge takes an
+  // idempotency key, so this is how a rerun avoids answering twice.
+  upsertThreadReply(target: ThreadTarget, threadId: string, marker: string, body: string): Promise<string>;
   // Whether a forge login is Sentryward itself, so its own comments never
   // count as a person's reply.
   isSelfLogin(login: string | undefined): boolean;

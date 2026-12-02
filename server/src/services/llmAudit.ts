@@ -13,6 +13,8 @@ const PURPOSES: Record<string, string> = {
   thread_answer: "reply",
   connection_test: "test",
   rule_suggestions: "rule_suggest",
+  // "/sentryward remember" (worker/runRemember.ts): a rule suggestion too.
+  remembered_rule: "rule_suggest",
 };
 
 export type AuditPurpose = "review" | "walkthrough" | "verify" | "probe" | "reply" | "rule_suggest" | "test";

@@ -5,7 +5,9 @@ import { execute } from "./execute.ts";
 import { claimDueDeliveries, recoverStaleDeliveries, runDelivery } from "./deliveryQueue.ts";
 import { runDueDigests } from "./digests.ts";
 import { claimNext, recoverStale, requeueInterrupted } from "./queue.ts";
+import { claimNextRemember, recoverStaleRemembers } from "./rememberQueue.ts";
 import { claimNextReply, recoverStaleReplies } from "./replyQueue.ts";
+import { executeRemember } from "./executeRemember.ts";
 import { executeReply } from "./executeReply.ts";
 import { runRetention } from "./retention.ts";
 import { sweepClosedChanges } from "./backlogSweep.ts";
@@ -50,11 +52,14 @@ let lastSuggestAt = 0;
 let suggesting: Promise<void> | null = null;
 
 // Claims are awaited one at a time; the work itself runs in the background up
-// to WORKER_CONCURRENCY jobs. Replies to inline threads share the slots and
+// to WORKER_CONCURRENCY jobs. Replies to inline threads and remember requests share the slots and
 // are claimed after reviews, which they are much smaller than.
 async function tick(): Promise<void> {
   const stale = await recoverStale(env.WORKER_LOCK_TIMEOUT_MS, env.WORKER_MAX_ATTEMPTS);
-  const recovered = stale.count + (await recoverStaleReplies(env.WORKER_LOCK_TIMEOUT_MS, env.WORKER_MAX_ATTEMPTS));
+  const recovered =
+    stale.count +
+    (await recoverStaleReplies(env.WORKER_LOCK_TIMEOUT_MS, env.WORKER_MAX_ATTEMPTS)) +
+    (await recoverStaleRemembers(env.WORKER_LOCK_TIMEOUT_MS, env.WORKER_MAX_ATTEMPTS));
   if (recovered > 0) {
     console.log(`[worker] recovered ${recovered} stale job(s)`);
   }
@@ -84,9 +89,19 @@ async function tick(): Promise<void> {
   while (!stopping && running.size < env.WORKER_CONCURRENCY) {
     const reply = await claimNextReply();
     if (!reply) {
-      return;
+      break;
     }
     const task: Promise<void> = executeReply(reply).finally(() => running.delete(task));
+    running.add(task);
+  }
+  // "/sentryward remember" requests come last: rare, and a reviewer waits on
+  // none of them.
+  while (!stopping && running.size < env.WORKER_CONCURRENCY) {
+    const request = await claimNextRemember();
+    if (!request) {
+      return;
+    }
+    const task: Promise<void> = executeRemember(request).finally(() => running.delete(task));
     running.add(task);
   }
 }

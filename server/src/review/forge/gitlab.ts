@@ -677,6 +677,17 @@ export class GitLabAdapter implements ForgeAdapter, ForgePublisher, ForgeHooks, 
     return String(note.id);
   }
 
+  async upsertThreadReply(target: ThreadTarget, threadId: string, marker: string, body: string): Promise<string> {
+    const discussion = await this.http.json<GlDiscussion>(this.discussion(target, threadId));
+    const existing = discussion.notes.filter((n) => !n.system && this.isSelf(n) && n.body.includes(marker)).at(-1);
+    if (!existing) return this.replyToThread(target, threadId, body);
+    const saved = await this.http.json<GlNote>(`${this.discussion(target, threadId)}/notes/${existing.id}`, {
+      method: "PUT",
+      body: JSON.stringify({ body }),
+    });
+    return String(saved.id);
+  }
+
   // GitLab has no batch review API, so each finding is its own discussion. A
   // multi-line finding is anchored on its first line; its suggestion block
   // carries the range.

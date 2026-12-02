@@ -451,6 +451,7 @@ model Repository {
   postedFindings PostedFinding[]
   findings       Finding[]
   threadReplies  ThreadReply[]
+  rememberRequests RememberRequest[]
   backlogItems   BacklogItem[]
   changeStates   ChangeState[]
   reviewComments ReviewComment[]
@@ -849,6 +850,15 @@ enum RuleSuggestionStatus {
   @@map("rule_suggestion_status")
 }
 
+// Where a suggestion came from: the weekly run over review history, or a
+// "/sentryward remember" comment (worker/runRemember.ts).
+enum RuleSuggestionSource {
+  history
+  command
+
+  @@map("rule_suggestion_source")
+}
+
 // A team rule drafted from review history, waiting for an admin. Nothing
 // reaches a config layer until it is approved (controllers/ruleSuggestions.controller.ts).
 model RuleSuggestion {
@@ -858,6 +868,7 @@ model RuleSuggestion {
   // the workspace's global settings.
   repositoryId  String?              @map("repository_id") @db.Uuid
   status        RuleSuggestionStatus @default(pending)
+  source        RuleSuggestionSource @default(history)
   // A ruleSchema value (review/config/schema.ts).
   rule          Json
   rationale     String
@@ -875,9 +886,75 @@ model RuleSuggestion {
   repository Repository?     @relation(fields: [repositoryId], references: [id], onDelete: SetNull)
   findings   Finding[]
   comments   ReviewComment[]
+  requests   RememberRequest[]
 
   @@index([workspaceId, status, createdAt])
   @@map("rule_suggestions")
+}
+
+enum RememberRequestStatus {
+  queued
+  running
+  done
+  skipped
+  failed
+
+  @@map("remember_request_status")
+}
+
+// A "/sentryward remember <convention>" comment, queued by the webhook and
+// drafted into a rule suggestion by the worker (worker/runRemember.ts). One
+// row per forge comment, so a redelivered webhook queues nothing new: turning
+// suggestions off blanks the text but keeps the row, which retention deletes.
+model RememberRequest {
+  id           String                @id @default(uuid()) @db.Uuid
+  repositoryId String                @map("repository_id") @db.Uuid
+  number       Int
+  // GitHub: an issue comment's id, or "review:<id>" for a review comment
+  // (the two are numbered separately). GitLab: the note id.
+  commentId    String                @map("comment_id")
+  // GitHub: the thread's root comment id. GitLab: the discussion id. Null for
+  // a comment on the change itself, answered with a comment of its own.
+  threadId     String?               @map("thread_id")
+  file         String?
+  actor        String
+  // What follows the command, as written: untrusted, only ever sent to a
+  // model as data. Blanked (with file and actor) by retention like review
+  // comments are deleted, and blanked when suggestions are turned off or the
+  // author is excluded. The row itself stays until the longest history window
+  // (HISTORY_MS) as the comment's receipt, so a late redelivery is a duplicate.
+  text         String
+  status       RememberRequestStatus @default(queued)
+  // drafted, turned_off, excluded, declined, blocked or limited, once decided.
+  // Intake decides turned_off, excluded and the per-change limit itself.
+  outcome      String?
+  // Fixed text only (a limit's sentence, or why Sentryward declined); never
+  // the model's own words.
+  reason       String?
+  suggestionId String?               @map("suggestion_id") @db.Uuid
+  replyId      String?               @map("reply_id")
+  error        String?
+  attempts     Int                   @default(0)
+  lockedAt     DateTime?             @map("locked_at") @db.Timestamptz
+  finishedAt   DateTime?             @map("finished_at") @db.Timestamptz
+  // When the comment was written (by the forge's clock), so retention ages
+  // the request as it ages review comments.
+  createdAt    DateTime              @default(now()) @map("created_at") @db.Timestamptz
+  // When intake queued the request for drafting (by Sentryward's clock); null
+  // for one intake refused. The per-change limit counts these, so a delivery
+  // arriving long after its comment was written still counts.
+  admittedAt   DateTime?             @map("admitted_at") @db.Timestamptz
+  // A reply that could not be posted waits until then before the next claim.
+  nextAttemptAt DateTime?            @map("next_attempt_at") @db.Timestamptz
+
+  repository Repository      @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  suggestion RuleSuggestion? @relation(fields: [suggestionId], references: [id], onDelete: SetNull)
+
+  @@unique([repositoryId, commentId])
+  @@index([repositoryId, number, admittedAt])
+  @@index([status, createdAt])
+  @@index([suggestionId])
+  @@map("remember_requests")
 }
 
 model LlmCredential {

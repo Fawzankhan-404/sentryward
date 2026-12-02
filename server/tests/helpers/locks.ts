@@ -12,3 +12,17 @@ export async function waitForLockWaiter(timeoutMs = 5_000): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
 }
+
+// Resolves once some session is blocked on a row or table lock, so a race test
+// can release a holder only after the other side reached the lock it holds.
+export async function waitForRowLockWaiter(timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const [row] = await prisma.$queryRaw<{ waiting: number }[]>`
+      SELECT count(*)::int AS waiting FROM pg_stat_activity
+      WHERE datname = current_database() AND wait_event_type = 'Lock'`;
+    if (row && row.waiting > 0) return;
+    if (Date.now() > deadline) throw new Error("No session started waiting on a lock");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}

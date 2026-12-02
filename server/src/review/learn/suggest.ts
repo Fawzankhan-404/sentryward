@@ -1,4 +1,5 @@
-import { ruleSchema, type Rule } from "../config/schema.ts";
+import picomatch from "picomatch";
+import { directoryContains, ruleSchema, type Rule } from "../config/schema.ts";
 
 // Rule suggestions learned from review history (worker/ruleSuggestions.ts).
 // Pure: what to send the model, and which of its drafts hold up. Nothing here
@@ -143,22 +144,71 @@ function overlap(a: Set<string>, b: Set<string>): number {
   return shared;
 }
 
+function sameRule(rule: DiscardedRule, other: DiscardedRule, byId: boolean): boolean {
+  const pattern = rule.pattern?.trim();
+  if (pattern && other.pattern?.trim() === pattern) return true;
+  if (byId) {
+    const id = ruleTerms(rule.id);
+    const otherId = ruleTerms(other.id);
+    if (Math.min(id.size, otherId.size) >= MIN_ID_TERMS && overlap(id, otherId) === Math.min(id.size, otherId.size)) return true;
+  }
+  const description = ruleTerms(firstSentence(rule.description));
+  const otherDescription = ruleTerms(firstSentence(other.description));
+  const shared = overlap(description, otherDescription);
+  const union = description.size + otherDescription.size - shared;
+  return union > 0 && shared / union >= DESCRIPTION_SIMILARITY;
+}
+
 // Whether a draft is a discarded rule again: the same pattern, an id whose
 // words all appear in the other's ("db-in-handlers", "no-db-calls-in-handlers"),
 // or a first sentence sharing most of its words.
 export function matchesDiscarded(rule: DiscardedRule, discarded: readonly DiscardedRule[]): boolean {
-  const id = ruleTerms(rule.id);
-  const description = ruleTerms(firstSentence(rule.description));
-  const pattern = rule.pattern?.trim();
-  return discarded.some((other) => {
-    if (pattern && other.pattern?.trim() === pattern) return true;
-    const otherId = ruleTerms(other.id);
-    if (Math.min(id.size, otherId.size) >= MIN_ID_TERMS && overlap(id, otherId) === Math.min(id.size, otherId.size)) return true;
-    const otherDescription = ruleTerms(firstSentence(other.description));
-    const shared = overlap(description, otherDescription);
-    const union = description.size + otherDescription.size - shared;
-    return union > 0 && shared / union >= DESCRIPTION_SIMILARITY;
+  return discarded.some((other) => sameRule(rule, other, true));
+}
+
+// A rule with the paths it is limited to, if any.
+export type PathedRule = DiscardedRule & Pick<Rule, "paths">;
+
+// A known rule and where it applies: the workspace's global settings (no
+// repositoryId), a repository's settings, or one of its folders.
+export type ScopedRule = PathedRule & { repositoryId?: string; directory?: string };
+
+// The known rules that apply to a rule for one repository: global ones, that
+// repository's own, and a folder's only when every path the draft names sits
+// inside that folder (a draft without paths covers the whole repository,
+// which a folder rule does not).
+export function rulesApplyingTo(rules: readonly ScopedRule[], repositoryId: string, paths: readonly string[] | undefined): PathedRule[] {
+  return rules.filter((rule) => {
+    if (!rule.repositoryId) return true;
+    if (rule.repositoryId !== repositoryId) return false;
+    if (rule.directory === undefined) return true;
+    return !!paths?.length && paths.every((path) => directoryContains(rule.directory!, path));
   });
+}
+
+// Whether a rule the workspace has (or has pending) already says what a draft
+// says: the same pattern or a first sentence sharing most of its words. Ids
+// are left out: a different rule that happens to share a name is renamed, not
+// dropped. A rule limited to some paths only covers a draft limited to those
+// paths too. The caller passes only rules that apply where the draft would
+// (rulesApplyingTo): one in another repository covers nothing here.
+export function coversRule(rule: PathedRule, rules: readonly PathedRule[]): boolean {
+  return rules.some((other) => {
+    if (!sameRule(rule, other, false)) return false;
+    if (!other.paths?.length) return true;
+    return !!rule.paths?.length && rule.paths.every((path) => pathCovered(path, other.paths!));
+  });
+}
+
+// Whether a draft's path lies within a rule's paths. A literal file path is
+// matched with the globs as the review engine matches files (rules.ts), so
+// "src/controllers/**" covers "src/controllers/users.ts". Whether one glob
+// contains another cannot be told reliably, so a glob only counts when the
+// rule names it as is: a miss leaves a duplicate for an admin, never drops a
+// request.
+function pathCovered(path: string, globs: readonly string[]): boolean {
+  if (globs.includes(path)) return true;
+  return !picomatch.scan(path).isGlob && picomatch(globs as string[], { dot: true })(path);
 }
 
 export interface DraftSuggestion {
@@ -268,8 +318,10 @@ export interface StoredEvidence {
   changes: number;
   // `at` (ISO) is the source's time; excerpts stored before it existed lack it,
   // as they lack `repositoryId`.
+  // "request": the text of a "/sentryward remember" command
+  // (worker/runRemember.ts), trimmed by retention like a comment.
   excerpts: {
-    kind: EvidenceItem["kind"];
+    kind: EvidenceItem["kind"] | "request";
     repositoryId?: string;
     repository: string;
     number: number;

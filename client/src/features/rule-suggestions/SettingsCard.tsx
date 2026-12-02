@@ -87,6 +87,11 @@ function SettingsForm(props: { settings: SuggestionSettings; onDirtyChange: (dir
             only while this is on, for at most 90 days (sooner under a shorter privacy retention); turning it off
             deletes them.
           </FieldDescription>
+          <FieldDescription className="text-xs">
+            While this is on, anyone who can push can also comment{" "}
+            <code className="font-mono">/sentryward remember &lt;convention&gt;</code> on a pull or merge request to have
+            the model draft a rule from it, which waits here for approval like any other suggestion.
+          </FieldDescription>
         </div>
       </Field>
       <div className="grid gap-6 md:grid-cols-[minmax(0,12rem)_1fr]">

@@ -1,7 +1,7 @@
 import { Prisma } from "../generated/prisma/client.ts";
 import { prisma } from "../lib/prisma.ts";
 import { ForgeError } from "../review/forge/http.ts";
-import { REVIEW_COMMAND } from "../lib/webhook.ts";
+import { REMEMBER_COMMAND, REVIEW_COMMAND, withoutNul } from "../lib/webhook.ts";
 import { markersIn, REPLY_MARKER } from "../review/core/markers.ts";
 import type { ThreadRoot } from "../review/forge/types.ts";
 import { ruleHistoryCutoff } from "../worker/retention.ts";
@@ -83,12 +83,6 @@ function isPermanent(err: unknown): boolean {
   return typeof sqlState === "string" && /^2[23]/.test(sqlState);
 }
 
-// Postgres text cannot hold NUL, so a body or path carrying one would be
-// refused on every redelivery. It means nothing to a reader either.
-function withoutNul(text: string): string {
-  return text.replaceAll("\u0000", "");
-}
-
 // GitLab's note hooks have sent "2015-05-17 18:21:36 UTC" as well as ISO 8601;
 // rewritten rather than left to the engine's lenient parsing.
 const GITLAB_UTC = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}(?:\.\d+)?) UTC$/;
@@ -125,7 +119,9 @@ async function record(input: ReviewCommentInput): Promise<ReviewCommentOutcome> 
   // an outdated or removed-line one (no line) teaches nothing a rule could hold.
   const line = input.line;
   if (!author || !input.file || line == null || input.isSelf || author.endsWith("[bot]")) return "skipped";
-  if (text.length < MIN_COMMENT_CHARS || REVIEW_COMMAND.test(text)) return "skipped";
+  // A command is a request to the bot, and a remember command reaches the
+  // suggestions on its own (rememberRequests.ts).
+  if (text.length < MIN_COMMENT_CHARS || REVIEW_COMMAND.test(text) || REMEMBER_COMMAND.test(text)) return "skipped";
   // Anything Sentryward posts carries a marker; a person quoting one is rare
   // enough to lose.
   if (text.includes(REPLY_MARKER) || markersIn(text).length > 0) return "skipped";

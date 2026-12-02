@@ -222,6 +222,8 @@ interface GhComment {
   id: number;
   body: string;
   user: { login: string } | null;
+  // Set on a reply: the root comment of its thread.
+  in_reply_to_id?: number;
 }
 
 interface GhReview {
@@ -665,6 +667,24 @@ export class GitHubAdapter implements ForgeAdapter, ForgePublisher, ForgeHooks, 
       { method: "POST", body: JSON.stringify({ body }) },
     );
     return String(created.id);
+  }
+
+  // There is no endpoint for one thread's replies: the change's review
+  // comments are read and narrowed to the thread by in_reply_to_id.
+  async upsertThreadReply(target: ThreadTarget, threadId: string, marker: string, body: string): Promise<string> {
+    const comments = await this.http.paginate<GhComment>(
+      `${repoApiPath(target.project)}/pulls/${target.number}/comments?per_page=100`,
+      linkHeaderNext,
+    );
+    const existing = comments
+      .filter((c) => this.isSelf(c) && String(c.in_reply_to_id ?? "") === threadId && c.body.includes(marker))
+      .at(-1);
+    if (!existing) return this.replyToThread(target, threadId, body);
+    const saved = await this.http.json<GhComment>(`${repoApiPath(target.project)}/pulls/comments/${existing.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ body }),
+    });
+    return String(saved.id);
   }
 
   // One review carries every inline comment, posted as COMMENT: approving or

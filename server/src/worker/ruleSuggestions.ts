@@ -3,7 +3,7 @@ import type { Resolve } from "../lib/hostSafety.ts";
 import { prisma } from "../lib/prisma.ts";
 import { resolveDashboardLayers } from "../review/config/load.ts";
 import type { Rule } from "../review/config/schema.ts";
-import { preselect, repoLabel, storedEvidence, validateSuggestions, type EvidenceItem } from "../review/learn/suggest.ts";
+import { preselect, repoLabel, storedEvidence, validateSuggestions, type EvidenceItem, type ScopedRule } from "../review/learn/suggest.ts";
 import { abortableGenerate, createGenerate, modelChain, type ApiKeys, type Endpoint, type Generate, type ProviderBaseUrls } from "../review/llm/providers.ts";
 import { suggestRules } from "../review/llm/ruleSuggest.ts";
 import { llmCredentialsFor } from "../services/llm.ts";
@@ -178,7 +178,7 @@ async function loadEvidence(workspaceId: string, excluded: string[], since: Date
   ];
 }
 
-type KnownRule = Pick<Rule, "id" | "description" | "pattern">;
+type KnownRule = Pick<Rule, "id" | "description" | "pattern" | "paths">;
 
 // Rules saved in any dashboard layer of the workspace. Read leniently: a saved
 // value that no longer parses still names ids a new rule must not reuse.
@@ -192,17 +192,38 @@ function rulesIn(settings: unknown): KnownRule[] {
             id: rule.id,
             description: String(rule.description ?? ""),
             ...(typeof rule.pattern === "string" ? { pattern: rule.pattern } : {}),
+            ...(Array.isArray(rule.paths) && rule.paths.every((path: unknown) => typeof path === "string") ? { paths: rule.paths } : {}),
           },
         ]
       : [],
   );
 }
 
+// The model a workspace's suggestions are drafted with: its own model
+// settings, as its global config resolves them, since a suggestion belongs to
+// no repository's run. Checked against the privacy policy first; "blocked"
+// when the policy refuses the primary model. Shared with worker/runRemember.ts.
+export async function workspaceSuggestModel(
+  workspaceId: string,
+  reviewSettings: unknown,
+  policy: EffectivePolicy,
+  deps: Pick<RuleSuggestionDeps, "credentialsFor" | "resolveHost">,
+) {
+  const config = resolveDashboardLayers({ globalSettings: reviewSettings, followGlobal: true }).config;
+  const model = modelChain(config.llm, "review")[0]!;
+  const llm = resolveLlm(config, [model], await deps.credentialsFor(workspaceId));
+  const guard = await guardModels(policy, [model, ...llm.fallbackModels], llm.endpoint, llm.baseUrls, deps.resolveHost);
+  const refused = guard.rejected.get(model);
+  if (refused) return { blocked: refused.message };
+  const fallbackModels = llm.fallbackModels.filter((fallback) => !guard.rejected.has(fallback));
+  return { config, llm, guard, fallbackModels };
+}
+
 // Takes a client so the save can read the rules again inside its transaction.
-async function knownRules(db: Prisma.TransactionClient, workspaceId: string, globalSettings: unknown) {
+export async function knownRules(db: Prisma.TransactionClient, workspaceId: string, globalSettings: unknown) {
   const [repos, pending, discarded] = await Promise.all([
-    db.repository.findMany({ where: { connection: { workspaceId } }, select: { settings: true, directories: true } }),
-    db.ruleSuggestion.findMany({ where: { workspaceId, status: "pending" }, select: { rule: true } }),
+    db.repository.findMany({ where: { connection: { workspaceId } }, select: { id: true, followGlobal: true, settings: true, directories: true } }),
+    db.ruleSuggestion.findMany({ where: { workspaceId, status: "pending" }, select: { rule: true, repositoryId: true } }),
     // Every discarded rule, not only those the prompt shows: the model may
     // ignore the prompt, and a discarded rule must never come back, under its
     // own id or (checked by validateSuggestions) a new one.
@@ -215,14 +236,34 @@ async function knownRules(db: Prisma.TransactionClient, workspaceId: string, glo
   const discardedRules = discarded.flatMap((row) => rulesIn({ rules: [row.rule] }));
   const existing = new Map<string, KnownRule>();
   const add = (rules: KnownRule[]) => rules.forEach((rule) => existing.has(rule.id) || existing.set(rule.id, rule));
-  add(rulesIn(globalSettings));
+  // Every rule with where it applies, for a check that must only count rules
+  // reaching the target (a "/sentryward remember" request's repository).
+  // A repository following the global config uses neither its own settings
+  // nor its folders' (review/config/load.ts), so their rules apply nowhere.
+  const scoped: ScopedRule[] = [];
+  const globalRules = rulesIn(globalSettings);
+  add(globalRules);
+  scoped.push(...globalRules);
   for (const repo of repos) {
-    add(rulesIn(repo.settings));
+    const repoRules = rulesIn(repo.settings);
+    add(repoRules);
+    if (!repo.followGlobal) scoped.push(...repoRules.map((rule) => ({ ...rule, repositoryId: repo.id })));
     if (Array.isArray(repo.directories)) {
-      for (const dir of repo.directories) add(rulesIn((dir as { settings?: unknown } | null)?.settings));
+      for (const dir of repo.directories) {
+        const setting = dir as { path?: unknown; settings?: unknown } | null;
+        const dirRules = rulesIn(setting?.settings);
+        add(dirRules);
+        if (!repo.followGlobal && typeof setting?.path === "string") {
+          const directory = setting.path;
+          scoped.push(...dirRules.map((rule) => ({ ...rule, repositoryId: repo.id, directory })));
+        }
+      }
     }
   }
   const pendingRules = pending.flatMap((row) => rulesIn({ rules: [row.rule] }));
+  // A pending suggestion applies where it would be saved: its repository, or
+  // the global settings.
+  scoped.push(...pending.flatMap((row) => rulesIn({ rules: [row.rule] }).map((rule) => (row.repositoryId ? { ...rule, repositoryId: row.repositoryId } : rule))));
   // `.sentryward.yaml` rules are not known here; an approved rule that clashes
   // with one is reported by the review that reads the file, like any clash.
   const takenIds = new Set([
@@ -232,6 +273,7 @@ async function knownRules(db: Prisma.TransactionClient, workspaceId: string, glo
   ]);
   return {
     existingRules: [...existing.values(), ...pendingRules],
+    scopedRules: scoped,
     discarded: discardedRules.slice(0, MAX_DISCARDED_SHOWN),
     allDiscarded: discardedRules,
     takenIds,
@@ -249,18 +291,12 @@ export async function suggestForWorkspace(workspaceId: string, token: string, no
   const evidence = preselect(await loadEvidence(workspaceId, workspace.ruleSuggestionsExcludedReviewers, since), minEvidence);
   if (!evidence.length) return { workspaceId, outcome: "not_enough_history" };
 
-  // The workspace's own model settings, as its global config resolves them:
-  // the run belongs to no repository.
-  const config = resolveDashboardLayers({ globalSettings: workspace.reviewSettings, followGlobal: true }).config;
-  const model = modelChain(config.llm, "review")[0]!;
-  const llm = resolveLlm(config, [model], await deps.credentialsFor(workspaceId));
-  const guard = await guardModels(policy, [model, ...llm.fallbackModels], llm.endpoint, llm.baseUrls, deps.resolveHost);
-  const refused = guard.rejected.get(model);
-  if (refused) {
-    console.log("[worker] rule suggestions for workspace %s blocked by its privacy policy: %s", workspaceId, refused.message);
-    return { workspaceId, outcome: "blocked", reason: refused.message };
+  const setup = await workspaceSuggestModel(workspaceId, workspace.reviewSettings, policy, deps);
+  if ("blocked" in setup) {
+    console.log("[worker] rule suggestions for workspace %s blocked by its privacy policy: %s", workspaceId, setup.blocked);
+    return { workspaceId, outcome: "blocked", reason: setup.blocked };
   }
-  const fallbackModels = llm.fallbackModels.filter((fallback) => !guard.rejected.has(fallback));
+  const { config, llm, guard, fallbackModels } = setup;
   const known = await knownRules(prisma, workspaceId, workspace.reviewSettings);
 
   // Suggestions may have been turned off since the claim, and the stored

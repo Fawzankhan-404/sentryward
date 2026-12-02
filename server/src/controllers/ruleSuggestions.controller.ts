@@ -24,6 +24,7 @@ const RUN_COOLDOWN_MS = 60 * 60 * 1000;
 const suggestionSelect = {
   id: true,
   status: true,
+  source: true,
   rule: true,
   rationale: true,
   evidence: true,
@@ -101,25 +102,32 @@ export async function getRuleSuggestionSettings(req: Request, res: Response) {
 }
 
 // Drops the review comment excerpts (people's words) from the workspace's
-// suggestions, or only from those listed. Dismissal excerpts stay with the
+// suggestions, or only from those listed, and with `requests` the text of
+// "/sentryward remember" commands too. Dismissal excerpts stay with the
 // findings they quote. Excerpts name no author, so a suggestion loses all its
 // comment excerpts, not only one reviewer's. The rows are locked in id order
 // first, as retention's excerpt trim does: two bulk UPDATEs locking the same
 // rows in different orders would deadlock.
-async function stripCommentExcerpts(tx: Prisma.TransactionClient, workspaceId: string, suggestionIds?: string[]) {
+async function stripCommentExcerpts(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  suggestionIds?: string[],
+  { requests = false }: { requests?: boolean } = {},
+) {
   const scope = suggestionIds ? Prisma.sql`AND id = ANY(${suggestionIds}::uuid[])` : Prisma.empty;
+  const kinds = requests ? ["comment", "request"] : ["comment"];
   const locked = await tx.$queryRaw<{ id: string }[]>`
     SELECT id FROM rule_suggestions
     WHERE workspace_id = ${workspaceId}::uuid
       AND jsonb_typeof(evidence->'excerpts') = 'array'
-      AND EXISTS (SELECT 1 FROM jsonb_array_elements(evidence->'excerpts') e WHERE e->>'kind' = 'comment')
+      AND EXISTS (SELECT 1 FROM jsonb_array_elements(evidence->'excerpts') e WHERE e->>'kind' = ANY(${kinds}::text[]))
       ${scope}
     ORDER BY id FOR UPDATE
   `;
   if (!locked.length) return;
   await tx.$executeRaw`
     UPDATE rule_suggestions SET evidence = jsonb_set(evidence, '{excerpts}', COALESCE(
-      (SELECT jsonb_agg(e) FROM jsonb_array_elements(evidence->'excerpts') e WHERE e->>'kind' IS DISTINCT FROM 'comment'),
+      (SELECT jsonb_agg(e) FROM jsonb_array_elements(evidence->'excerpts') e WHERE NOT (COALESCE(e->>'kind', '') = ANY(${kinds}::text[]))),
       '[]'::jsonb
     ))
     WHERE id = ANY(${locked.map((row) => row.id)}::uuid[])
@@ -144,11 +152,13 @@ export async function stripRepositoryEvidence(
   workspaceId: string,
   repo: { id: string; host: string; fullPath: string },
 ) {
-  const [comments, findings] = [
+  const [comments, findings, requests] = [
     await tx.reviewComment.findMany({ where: { repositoryId: repo.id, suggestionId: { not: null } }, select: { id: true, suggestionId: true } }),
     await tx.finding.findMany({ where: { repositoryId: repo.id, suggestionId: { not: null } }, select: { id: true, suggestionId: true } }),
+    // A suggestion drafted from a "/sentryward remember" here quotes it too.
+    await tx.rememberRequest.findMany({ where: { repositoryId: repo.id, suggestionId: { not: null } }, select: { suggestionId: true } }),
   ];
-  const suggestionIds = [...new Set([...comments, ...findings].map((row) => row.suggestionId!))];
+  const suggestionIds = [...new Set([...comments, ...findings, ...requests].map((row) => row.suggestionId!))];
   if (!suggestionIds.length) return;
   const rows = await tx.$queryRaw<{ id: string; evidence: unknown }[]>`
     SELECT id, evidence FROM rule_suggestions WHERE id = ANY(${suggestionIds}::uuid[]) ORDER BY id FOR UPDATE
@@ -201,7 +211,23 @@ export async function saveRuleSuggestionSettings(req: Request, res: Response) {
     const inWorkspace = { repository: { connection: { workspaceId } } };
     if (!enabled) {
       await tx.reviewComment.deleteMany({ where: inWorkspace });
-      await stripCommentExcerpts(tx, workspaceId);
+      // Remember requests hold people's words as well, so every one loses its
+      // text now. The rows stay: each is the only record that its forge
+      // comment was handled, so a redelivered webhook inserts nothing (and
+      // posts nothing) while it lasts (retention keeps it, text-free, to the
+      // longest history window). One not yet decided is decided now as turned
+      // off, so the worker posts that answer rather than reading the blank
+      // text as a bare command.
+      // A request the worker is running keeps going until its next check:
+      // runRemember.ts checks the text before and during the model call and
+      // again under lock before saving, so turning suggestions back on
+      // meanwhile does not revive it. The second update catches a row the
+      // worker decided between the two (it waits on this transaction's lock).
+      // New requests read these settings under a share lock on the workspace
+      // row (rememberRequests.ts), which the update above holds.
+      await tx.rememberRequest.updateMany({ where: { ...inWorkspace, outcome: null }, data: { outcome: "turned_off", text: "" } });
+      await tx.rememberRequest.updateMany({ where: { ...inWorkspace, text: { not: "" } }, data: { text: "" } });
+      await stripCommentExcerpts(tx, workspaceId, undefined, { requests: true });
     } else if (excludedReviewers.length) {
       // An excluded reviewer's comments are not kept, including those already
       // stored, nor the excerpts of suggestions that cited them.
@@ -214,8 +240,37 @@ export async function saveRuleSuggestionSettings(req: Request, res: Response) {
         select: { suggestionId: true },
         distinct: ["suggestionId"],
       });
+      // Their "/sentryward remember" requests too, as turning suggestions off
+      // does: the text goes, the row stays as the comment's receipt, and one
+      // not yet decided is answered as excluded.
+      const byActor = {
+        ...inWorkspace,
+        OR: excludedReviewers.map((login) => ({ actor: { equals: login, mode: "insensitive" as const } })),
+      };
+      const requested = await tx.rememberRequest.findMany({
+        where: { ...byActor, suggestionId: { not: null } },
+        select: { suggestionId: true },
+        distinct: ["suggestionId"],
+      });
+      // Both groups of suggestions are locked together in id order before
+      // either strip: each strip alone locks in id order, but one after the
+      // other they would not, and retention's excerpt trim locks every
+      // suggestion it touches in a single id-ordered pass. The strips then
+      // re-lock rows already held, each keeping its own excerpt kinds.
+      const toStrip = [...new Set([...cited, ...requested].map((row) => row.suggestionId!))];
+      if (toStrip.length) {
+        await tx.$queryRaw`
+          SELECT id FROM rule_suggestions WHERE id = ANY(${toStrip}::uuid[]) AND workspace_id = ${workspaceId}::uuid
+          ORDER BY id FOR UPDATE
+        `;
+      }
       await tx.reviewComment.deleteMany({ where });
       if (cited.length) await stripCommentExcerpts(tx, workspaceId, cited.map((row) => row.suggestionId!));
+      await tx.rememberRequest.updateMany({ where: { ...byActor, outcome: null }, data: { outcome: "excluded", text: "" } });
+      await tx.rememberRequest.updateMany({ where: { ...byActor, text: { not: "" } }, data: { text: "" } });
+      if (requested.length) {
+        await stripCommentExcerpts(tx, workspaceId, requested.map((row) => row.suggestionId!), { requests: true });
+      }
     }
   });
   res.json(await settingsBody(workspaceId));
