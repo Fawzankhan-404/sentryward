@@ -59,6 +59,8 @@ export const CHOICES = [
   { name: "thinkingSupport", key: "thinking", section: "llm.capabilities" },
   { name: "toolSupport", key: "tools", section: "llm.capabilities", boolean: true },
   { name: "deepReview", key: "enabled", section: "review.deep", boolean: true },
+  { name: "deepPasses", key: "passes", section: "review.deep" },
+  { name: "deepScope", key: "scope", section: "review.deep" },
   { name: "agentFiles", key: "enabled", section: "review.agentFiles", boolean: true },
   { name: "approval", key: "enabled", section: "output.approval", boolean: true },
   { name: "approvalWhen", key: "when", section: "output.approval" },
@@ -255,6 +257,7 @@ export interface FormState {
   // "" inherits, which ends at llm.model.
   walkthroughModel: string
   verifyModel: string
+  specialistModel: string
   // INHERIT in a repository, otherwise a saved provider connection.
   connection: string
   severityFloor: string
@@ -300,6 +303,7 @@ export type FormErrors = Partial<
     | "fallbackModels"
     | "walkthroughModel"
     | "verifyModel"
+    | "specialistModel"
     | "connection"
     | "categories"
     | "specialists"
@@ -493,6 +497,7 @@ export function toForm(settings: ConfigOverride): FormState {
     fallbackModels: [...(settings.llm?.fallbackModels ?? [])],
     walkthroughModel: settings.llm?.walkthroughModel ?? "",
     verifyModel: settings.llm?.verifyModel ?? "",
+    specialistModel: settings.llm?.specialistModel ?? "",
     // endpointKey is the provider reference used by the legacy two-field UI.
     // Reading it here converts that configuration on the next save.
     connection: settings.llm?.connection ?? settings.llm?.endpointKey ?? INHERIT,
@@ -548,6 +553,7 @@ export function toSettings(base: ConfigOverride, form: FormState): ConfigOverrid
       ["fallbackModels", fallbackModels.length ? fallbackModels : undefined],
       ["walkthroughModel", form.walkthroughModel.trim() || undefined],
       ["verifyModel", form.verifyModel.trim() || undefined],
+      ["specialistModel", form.specialistModel.trim() || undefined],
       ["connection", pick(form.connection)],
       // New dashboard writes replace the old copied endpoint values.
       ["baseUrl", undefined],
@@ -679,7 +685,7 @@ export function validateForm(
   }
 
   const modelHint = 'Use "provider/model", e.g. anthropic/claude-sonnet-5-5'
-  for (const name of ["model", "walkthroughModel", "verifyModel"] as const) {
+  for (const name of ["model", "walkthroughModel", "verifyModel", "specialistModel"] as const) {
     const model = form[name].trim()
     if (model && !MODEL_PATTERN.test(model)) errors[name] = modelHint
   }

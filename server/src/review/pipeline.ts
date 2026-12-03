@@ -28,9 +28,17 @@ import { MAX_MANIFEST_CHARS, MAX_REJECTED_CHARS, reviewLensPrompt, reviewSystemP
 import { reservedBudget, searchBudget } from "./agent/tools.ts";
 import { ToolsUnsupportedError, toolsUnsupportedWarning, type GenerateAgentic } from "./llm/agentic.ts";
 import { reviewChunkAgentic } from "./llm/agenticReview.ts";
-import { errorMessage, failedUsage, spentBy, type Generate } from "./llm/providers.ts";
+import { errorMessage, failedUsage, modelChain, spentBy, type Generate } from "./llm/providers.ts";
 import { reviewChunk, type ChunkReview } from "./llm/review.ts";
-import { deepDecision, lensCovers, lensesFor, type Lens } from "./llm/lenses.ts";
+import {
+  deepDecision,
+  lensCovers,
+  lensesFor,
+  lensModelPurpose,
+  lensSpecialists,
+  scopedSpecialistPass,
+  type Lens,
+} from "./llm/lenses.ts";
 import { dedupeAcrossLenses } from "./validate/dedupeAcrossLenses.ts";
 import { mergeAcrossLenses } from "./validate/lensDedupe.ts";
 import { generateWalkthrough, type WalkthroughIssues } from "./llm/walkthrough.ts";
@@ -143,6 +151,23 @@ function sameProblem(model: Finding, tool: Finding): boolean {
     model.startLine <= tool.endLine &&
     tool.startLine <= model.endLine
   );
+}
+
+// The lens a grouped pass asked for is copied to the finding's reviewer; the
+// field itself is not part of a finding.
+function withoutLens<T extends { lens?: string | null }>(finding: T): Omit<T, "lens"> {
+  const { lens: _lens, ...rest } = finding;
+  return rest;
+}
+
+// Who an extra pass's finding is filed under: for a specialist pass, the
+// member the model named, or its first member when it named none of them (a
+// clean reply skips the repair, so the schema's any-specialist enum lets an
+// outsider through); for a custom reviewer, the reviewer. The lens is not
+// part of the fingerprint, so a wrong guess only mislabels the finding.
+function reviewerOf(finding: { lens?: string | null }, lens: Lens): string {
+  const members: string[] = lensSpecialists(lens);
+  return finding.lens && members.includes(finding.lens) ? finding.lens : (members[0] ?? lens.id);
 }
 
 // One review, start to finish, with no I/O but the model calls. Every failure
@@ -322,7 +347,7 @@ export async function runReview(input: RunReviewInput, deps: ReviewDeps): Promis
         input.focus,
         lens,
         input.agentFiles,
-        cachePrefix,
+        { cachePrefix, lensField },
       );
     if (!agentic) return { chunk, lens, review: await review() };
     try {
@@ -338,6 +363,7 @@ export async function runReview(input: RunReviewInput, deps: ReviewDeps): Promis
         input.focus,
         lens,
         input.agentFiles,
+        { lensField },
       );
       return { chunk: toolContext ? { ...chunk, toolContext } : chunk, lens, review: result };
     } catch (err) {
@@ -360,9 +386,30 @@ export async function runReview(input: RunReviewInput, deps: ReviewDeps): Promis
   // as a plain one would before the specialists add to it.
   // A custom reviewer only reviews the passes holding a file it covers, so one
   // scoped to a folder the change does not touch costs nothing.
+  // With review.deep.scope "relevant", a specialist also skips a chunk that
+  // cannot hold its kind of defect, and a group keeps only the members that
+  // apply. Skipped ones are listed in the result, so a smaller review says why.
+  const scopeSpecialists = config.review.deep.scope === "relevant";
+  const reviewedFileCount = new Set(chunks.flatMap((chunk) => chunk.parts.map((part) => part.file.path))).size;
+  const skippedPasses: { chunk: number; lens: string }[] = [];
   const passes = lenses.flatMap((lens) =>
-    chunks.filter((chunk) => chunk.parts.some((part) => lensCovers(lens, part.file.path))).map((chunk) => ({ chunk, lens })),
+    chunks.flatMap((chunk) => {
+      const paths = chunk.parts.map((part) => part.file.path);
+      if (!paths.some((path) => lensCovers(lens, path))) return [];
+      if (!scopeSpecialists || lens.kind !== "specialist") return [{ chunk, lens }];
+      const pass = scopedSpecialistPass(lens, paths, reviewedFileCount);
+      const kept = pass ? lensSpecialists(pass) : [];
+      for (const id of lensSpecialists(lens)) {
+        if (!kept.includes(id)) skippedPasses.push({ chunk: chunk.index, lens: id });
+      }
+      return pass ? [{ chunk, lens: pass }] : [];
+    }),
   );
+  // With any grouped specialist pass planned, every pass asks for the lens
+  // field, so the schema in the system prompt (and with it the prefix the
+  // passes over a chunk share in the cache) is the same for all of them. A
+  // review without one keeps the plain schema.
+  const lensField = passes.some(({ lens }) => lens.members !== undefined);
   let passesDone = 0;
   // With nothing planned there are no passes to count.
   const reportPasses = () => {
@@ -370,12 +417,16 @@ export async function runReview(input: RunReviewInput, deps: ReviewDeps): Promis
   };
   reportPasses();
   const limit = limiter(deps.concurrency ?? 3);
-  const passesPerChunk = new Map<number, number>();
-  for (const { chunk } of passes) passesPerChunk.set(chunk.index, (passesPerChunk.get(chunk.index) ?? 0) + 1);
+  // A prefix is cached per model, so passes share it only with passes over
+  // the same chunk on the same model (llm.specialistModel can differ).
+  const cacheGroup = ({ chunk, lens }: { chunk: Chunk; lens: Lens }) =>
+    `${chunk.index}:${modelChain(config.llm, lensModelPurpose(lens))[0]}`;
+  const passesPerGroup = new Map<string, number>();
+  for (const pass of passes) passesPerGroup.set(cacheGroup(pass), (passesPerGroup.get(cacheGroup(pass)) ?? 0) + 1);
   const runPass = ({ chunk, lens }: { chunk: Chunk; lens: Lens }): Promise<PassOutcome> =>
     limit(async () => {
       try {
-        return await reviewPass(chunk, lens, (passesPerChunk.get(chunk.index) ?? 0) > 1);
+        return await reviewPass(chunk, lens, (passesPerGroup.get(cacheGroup({ chunk, lens })) ?? 0) > 1);
       } catch (err) {
         return { chunk, lens, error: errorMessage(err), spent: failedUsage(spentBy(err), "review", chunk.index) };
       } finally {
@@ -389,16 +440,27 @@ export async function runReview(input: RunReviewInput, deps: ReviewDeps): Promis
   // together and read the prefix from it. Passes started together would each
   // miss. All general passes are queued before any other lens, so they still
   // go first; a chunk's other lenses join the queue once its general pass has
-  // settled, failed or not (runPass never rejects).
+  // settled, failed or not (runPass never rejects). A lens on another model
+  // (llm.specialistModel) cannot read the general pass's cache, so the first
+  // pass on that model warms it for the rest, still after the general pass.
   const generalFor = new Map<number, Promise<PassOutcome>>();
+  const warmers = new Map<string, Promise<PassOutcome>>();
   for (const pass of passes) {
-    if (pass.lens.kind === "general") generalFor.set(pass.chunk.index, runPass(pass));
+    if (pass.lens.kind !== "general") continue;
+    const run = runPass(pass);
+    generalFor.set(pass.chunk.index, run);
+    warmers.set(cacheGroup(pass), run);
   }
   const outcomes = await Promise.all(
     passes.map((pass) => {
       if (pass.lens.kind === "general") return generalFor.get(pass.chunk.index)!;
-      const warm = generalFor.get(pass.chunk.index);
-      return warm ? warm.then(() => runPass(pass)) : runPass(pass);
+      const group = cacheGroup(pass);
+      const warm = warmers.get(group);
+      if (warm) return warm.then(() => runPass(pass));
+      const general = generalFor.get(pass.chunk.index);
+      const run = general ? general.then(() => runPass(pass)) : runPass(pass);
+      warmers.set(group, run);
+      return run;
     }),
   );
   // A specialist's or custom reviewer's calls are tagged so their cost can be
@@ -432,7 +494,10 @@ export async function runReview(input: RunReviewInput, deps: ReviewDeps): Promis
       // one it was checking; the general pass reports rule violations.
       raw.push(
         ...outcome.review.findings.map((finding) =>
-          extraPass ? { ...finding, ruleId: null, model, reviewer: outcome.lens.id } : { ...finding, model },
+          // A grouped specialist pass names the member that found each one.
+          extraPass
+            ? { ...withoutLens(finding), ruleId: null, model, reviewer: reviewerOf(finding, outcome.lens) }
+            : { ...withoutLens(finding), model },
         ),
       );
       usage.push(...tagLens(outcome.lens, [...outcome.review.failedUsage, outcome.review.usage]));
@@ -632,6 +697,7 @@ export async function runReview(input: RunReviewInput, deps: ReviewDeps): Promis
     ...(walkthrough ? { walkthrough } : {}),
     ...(input.focus ? { focus: input.focus } : {}),
     ...(input.agentFiles?.length ? { agentFiles: input.agentFiles.map((file) => file.path) } : {}),
+    ...(skippedPasses.length ? { skippedPasses } : {}),
     ...(deep.auto ? { deepAuto: { ran: deep.run, matched: deep.auto.matched.slice(0, MAX_RISKY_AREAS) } } : {}),
     ...(increment
       ? {

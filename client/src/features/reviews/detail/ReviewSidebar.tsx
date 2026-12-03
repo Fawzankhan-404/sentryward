@@ -205,7 +205,9 @@ function ChangeCard({ review, result }: { review: ReviewDetail; result: ReviewRe
   // The extra passes that ran, read off their calls: settings can turn deep
   // review on without the run asking for it. Custom reviewers are told apart
   // from the specialists by the run's own config.
-  const lensIds = [...new Set((result?.usage ?? []).flatMap((call) => (call.lens ? [call.lens] : [])))]
+  // A grouped specialist pass is tagged with its members joined by "+"
+  // (server review/llm/lenses.ts), so each member counts as a specialist.
+  const lensIds = [...new Set((result?.usage ?? []).flatMap((call) => (call.lens ? call.lens.split("+") : [])))]
   const customNames = new Map((review.resolvedConfig?.config?.reviewers ?? []).map((reviewer) => [reviewer.id, reviewer.name]))
   const specialists = lensIds.filter((id) => !customNames.has(id))
   const customReviewers = lensIds.filter((id) => customNames.has(id)).map((id) => customNames.get(id)!)
@@ -287,6 +289,15 @@ function ChangeCard({ review, result }: { review: ReviewDetail; result: ReviewRe
                 Standard (auto: no selected risk in reviewed code)
               </span>
             )}
+          </Row>
+        )}
+        {result?.skippedPasses && result.skippedPasses.length > 0 && (
+          <Row label="Skipped">
+            <span
+              title={result.skippedPasses.map((skip) => `${skip.lens} on pass ${skip.chunk}`).join("\n")}
+            >
+              {result.skippedPasses.length} specialist pass{result.skippedPasses.length === 1 ? "" : "es"} (not relevant)
+            </span>
           </Row>
         )}
         {customReviewers.length > 0 && (

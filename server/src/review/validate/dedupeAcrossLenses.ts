@@ -2,6 +2,7 @@ import type { Config } from "../config/schema.ts";
 import { mapLimit } from "../core/mapLimit.ts";
 import type { Finding, LlmUsage } from "../core/models.ts";
 import { judgeDuplicates } from "../llm/dedupe.ts";
+import { passKey, type PassKey } from "../llm/lenses.ts";
 import { errorMessage, failedUsage, spentBy, type Generate } from "../llm/providers.ts";
 import { collapseFingerprints, disjoint, mergeableCategories, mergeInto, type Contributors } from "./lensDedupe.ts";
 import { compareFindings } from "./validator.ts";
@@ -78,10 +79,14 @@ function components(count: number, linked: (i: number, j: number) => boolean): n
 // file into one group; only a group still too big after that is cut to its
 // strongest DEDUPE_MAX_GROUP. No group, no model call: a review without extra
 // passes never has one.
-export function candidateGroups(findings: Finding[], passesOf: (finding: Finding) => Passes): Finding[][] {
+export function candidateGroups(
+  findings: Finding[],
+  passesOf: (finding: Finding) => Passes,
+  key?: PassKey,
+): Finding[][] {
   const names = findings.map(identifiers);
   const comparable = (a: Finding, b: Finding): boolean =>
-    a.file === b.file && mergeableCategories(a.category, b.category) && disjoint(passesOf(a), passesOf(b));
+    a.file === b.file && mergeableCategories(a.category, b.category) && disjoint(passesOf(a), passesOf(b), key);
   const linked = components(findings.length, (i, j) => {
     const a = findings[i]!;
     const b = findings[j]!;
@@ -102,8 +107,9 @@ export function candidateGroups(findings: Finding[], passesOf: (finding: Finding
 // Merges the reports mergeAcrossLenses could not match by title: the model is
 // shown each group of nearby reports from different passes and names the ones
 // that describe one root cause. The same limits apply as for a title match:
-// two reports from one pass are never merged, the stronger report is kept,
-// and the general pass keeps its report on a tie. A failed call keeps its
+// two reports from one pass (a grouped specialist pass counting as one) are
+// never merged, the stronger report is kept, and the general pass keeps its
+// report on a tie. A failed call keeps its
 // group as reported. It runs whatever review.verify says, as merging repeats
 // is not verification, and files its usage under verify. It calls the verify
 // model only when verification runs, and the review model otherwise: runJob
@@ -122,7 +128,8 @@ export async function dedupeAcrossLenses(input: DedupeInput): Promise<DedupeResu
   const passesOf = (finding: Finding): Passes => contributors.get(finding.fingerprint) ?? new Set([finding.reviewer]);
   const rank = new Map([...findings].sort(compareFindings).map((finding, i) => [finding, i]));
   const reachable = input.config.reviewers.some((reviewer) => reviewer.maxFindings) ? Infinity : 2 * input.maxFindings;
-  const groups = candidateGroups(findings, passesOf).filter((group) => group.some((finding) => rank.get(finding)! < reachable));
+  const key = passKey(input.config);
+  const groups = candidateGroups(findings, passesOf, key).filter((group) => group.some((finding) => rank.get(finding)! < reachable));
   const result: DedupeResult = { findings, merged: 0, contributors, usage: [], warnings: [] };
   if (!groups.length) return result;
 
@@ -168,7 +175,7 @@ export async function dedupeAcrossLenses(input: DedupeInput): Promise<DedupeResu
         // candidateGroups keeps apart.
         if (
           removed.has(findings[index]!) ||
-          !disjoint(passes[target]!, passes[index]!) ||
+          !disjoint(passes[target]!, passes[index]!, key) ||
           !mergeableCategories(kept[target]!.category, kept[index]!.category)
         )
           continue;

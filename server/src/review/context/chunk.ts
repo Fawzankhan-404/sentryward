@@ -25,7 +25,7 @@ export interface ChunkPlan {
 }
 
 export const TEST_PATH = /(^|\/)(__tests__|tests?|spec)\/|\.(test|spec)\.[a-z]+$/i;
-const SUPPORT_PATH = /\.(md|mdx|txt|rst|ya?ml|json|toml|ini|lock)$|(^|\/)docs?\//i;
+export const SUPPORT_PATH = /\.(md|mdx|txt|rst|ya?ml|json|toml|ini|lock)$|(^|\/)docs?\//i;
 
 // Code that defines behaviour is read first, then the tests that pin it, then
 // docs and config, so a truncated review loses the least important part.

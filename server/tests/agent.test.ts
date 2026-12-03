@@ -365,6 +365,34 @@ describe("createGenerateAgentic", () => {
     expect(ledger.get("openai/gpt-x")).toEqual({ thinking: "none", tools: true });
   });
 
+  it("drops a refused cache key before reading the refusal as one of thinking", async () => {
+    // A gateway whose error echoes the request names the reasoning option too.
+    const { fetch, calls } = fetchStub([
+      {
+        method: "POST",
+        url: ROUTER,
+        status: 400,
+        body: { error: { message: "Unrecognized request argument: prompt_cache_key (request had reasoning_effort, prompt_cache_key)" } },
+        times: 1,
+      },
+      step(chat({ tool: { name: "report_findings", args: REPORT } })),
+    ]);
+    vi.stubGlobal("fetch", fetch);
+    const { ledger, observations } = memoryLedger();
+
+    const response = await createGenerateAgentic({}, router, {}, { ledger })(agenticRequest({ thinking: "high", cacheKey: "sw-abc" }));
+
+    expect(response.object.findings).toHaveLength(1);
+    expect(calls).toHaveLength(2);
+    expect(JSON.parse(calls[0]!.body!).prompt_cache_key).toBe("sw-abc");
+    const retry = JSON.parse(calls[1]!.body!);
+    expect(retry.prompt_cache_key).toBeUndefined();
+    expect(retry.reasoning_effort).toBeDefined();
+    // The stub's reply shows no reasoning, which the ledger notes after the
+    // call; what must not be recorded is a refusal of the thinking options.
+    expect(observations.some((observation) => observation.detail?.startsWith("Rejected thinking"))).toBe(false);
+  });
+
   it("does not offer tools to a model recorded without them", async () => {
     const { fetch, calls } = fetchStub([]);
     vi.stubGlobal("fetch", fetch);

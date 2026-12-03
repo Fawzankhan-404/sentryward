@@ -1644,9 +1644,9 @@ context as a static one, and may call these tools:
 
 ### Deep review
 
-`review.deep` adds specialist passes on top of the general one. Each
-specialist reviews every planned pass of the change again, told to look for
-one kind of defect only:
+`review.deep` adds specialist passes on top of the general one. The
+specialists review every planned pass of the change again, each told to look
+for one kind of defect only:
 
 | Specialist | Looks for |
 | --- | --- |
@@ -1670,10 +1670,39 @@ one kind of defect only:
   reached only through context gathering do not switch it on. A run asked for a
   deep review still gets one. The review page's sidebar says whether auto ran it
   and for which files.
-- **Cost:** each selected specialist is one more model call per review pass, so
-  all seven make a review about eight times as expensive. Usage records each
-  specialist's calls, and the eval runner compares recall with and without it
-  (`npm run eval -- --compare --deep`).
+- `review.deep.passes` decides how the specialists share passes. `grouped`
+  (the default) runs them in three passes per review pass, each pairing
+  specialists that read the same things: `naming` with `leaks`, `invariants`
+  with `boundaries`, and `contracts` with `consistency` and `tests`. Each
+  specialist keeps its own instructions, and every finding names the
+  specialist it belongs to. Every pass of such a review, the general one
+  included, asks for that field, so all of them send the same system prompt
+  and share the cached prefix. Two findings from one grouped pass are never
+  merged as duplicates. `separate` gives each specialist a pass of its own, as
+  before.
+- `review.deep.scope: relevant` skips a specialist on a review pass that
+  cannot hold its kind of defect: none run on a pass made only of docs
+  (except `consistency`, which needs two or more reviewed files); a pass made
+  only of configuration files keeps `contracts` and `leaks` (a renamed key, a
+  secret in served config) but skips the rest; and `leaks`, `invariants`,
+  `boundaries` and `contracts` skip a pass of tests only. The review page
+  lists the skipped passes. The default, `all`, runs every specialist on every
+  pass.
+- `llm.specialist_model` runs the specialists on their own model, e.g. a
+  cheaper one, while the general pass and verification keep `llm.model`
+  (null, the default, uses `llm.model`; the fallbacks are shared).
+- **Cost:** every specialist pass resends the whole diff and context, so
+  grouped specialists cost about four times a standard review and separate
+  ones about eight. The general pass runs first and the specialist passes over
+  the same pass after it, so the provider's prompt cache can serve them the
+  shared prefix: Anthropic through cache markers, OpenAI through a
+  `prompt_cache_key` hashed from the change and pass (sent to OpenAI-compatible
+  gateways too, and dropped for the rest of a call when a gateway refuses it).
+  With a separate specialist model, its first pass warms that model's cache
+  for the others. Usage records each pass's calls and cached input, and the
+  eval runner compares recall with and without deep review
+  (`npm run eval -- --compare --deep`), or grouped against separate passes
+  (`--compare --deep --deep-passes grouped`).
 - Specialists see the same diff and context as the general pass (static or
   agentic). The team rules stay with the general pass, so a rule violation is
   never reported once per specialist.
@@ -1822,6 +1851,7 @@ llm:
   fallback_models: []
   walkthrough_model: null   # model for the PR summary; null uses model
   verify_model: null        # model for review.verify; null uses model (fallbacks are shared)
+  specialist_model: null    # model for deep review specialists; null uses model
   temperature: 0.2
   max_tokens: 8000
   thinking: off             # off | low | medium | high: reasoning budget for review passes
@@ -1855,6 +1885,8 @@ review:
     enabled: false          # true | false | auto: one more model call per pass for each specialist below
     auto_on: [auth, database, api]  # with auto: the risky changes that switch it on
     specialists: [naming, invariants, boundaries, contracts, tests, leaks, consistency]
+    passes: grouped         # grouped (3 shared passes) | separate (one per specialist)
+    scope: all              # all | relevant: skip specialists on passes that cannot hold their defect
   agent_files:              # CLAUDE.md, AGENTS.md, Cursor and Copilot rules as guidance (see Coding-agent instruction files)
     enabled: false          # read from the base revision; never rules, never blocking
     max_chars: 8000         # what each pass is shown, nearest folder first (1000-32000)
@@ -2727,6 +2759,7 @@ docker compose exec worker npm run eval -- --model anthropic/claude-sonnet-5-5 -
 | `--thinking` | the case's setting (`off`) | `off`, `low`, `medium` or `high` |
 | `--context` | the case's setting (`static`) | `static` or `agentic` |
 | `--deep` | the case's setting (off) | turn [deep review](#deep-review) on, and list each specialist's hits, false positives and cost |
+| `--deep-passes` | the config's (`grouped`) | `grouped` or `separate` specialist passes for a deep run; with `--compare --deep`, compare the other mode (baseline) against the one given (candidate) instead of deep review off and on |
 | `--compare` | off | review every case twice, with thinking off and static context, then with `--thinking` (default `medium`) and `--context`, and print recall, precision and cost side by side. With `--deep`, compare deep review off and on instead, both with the `--thinking` and `--context` given |
 | `--out` | `server/evals/reports/<time>-<model>.json` | where to write the report |
 

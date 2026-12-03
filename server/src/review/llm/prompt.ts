@@ -3,7 +3,7 @@ import { MAX_FOCUS, type ChangeSet, type Finding, type IssueContext, type Reject
 import type { Chunk } from "../context/chunk.ts";
 import { renderAgentFiles, type AgentFile } from "../context/agentFiles.ts";
 import { DEFAULT_RULE_CATEGORY, modelRules } from "../rules.ts";
-import type { Lens } from "./lenses.ts";
+import { SPECIALIST_INSTRUCTIONS, type Lens } from "./lenses.ts";
 
 const MAX_DESCRIPTION_CHARS = 4000;
 // How many recent dismissals to list, how much of each user note to keep, and
@@ -76,6 +76,21 @@ ${lens.instructions}
 Report nothing outside that, however real. File each finding under the category that fits it best, even one not listed in your instructions. Most diffs have no such problem; return an empty findings array then. ruleId is always null.`;
 }
 
+// A grouped deep review pass: several specialists in one call, each finding
+// naming the one it belongs to, so the chunk's prefix is paid for once per
+// group rather than once per specialist. Each keeps its own instructions, so
+// the group looks for exactly what its members would apart.
+function groupSection(lens: Lens): string {
+  const members = (lens.members ?? [])
+    .map((id) => `[${id}]\n${SPECIALIST_INSTRUCTIONS[id]}`)
+    .join("\n\n");
+  return `Deep review pass. A separate pass reviews this diff for everything else. In this pass look only for these kinds of defect, each on its own, as if it were the only one asked for:
+
+${members}
+
+Report nothing outside them, however real. Set lens on each finding to the bracketed name of the kind it belongs to; report a problem once, under the kind that fits it best. File each finding under the category that fits it best, even one not listed in your instructions. Most diffs have no such problem; return an empty findings array then. ruleId is always null.`;
+}
+
 // A custom reviewer the team defined. Its instructions come from the
 // dashboard or the base revision's config file, like the team rules, so they
 // are trusted; the general pass covers everything else, rules included.
@@ -99,7 +114,7 @@ const PASS_TAG = "pass_instructions";
 // neutralizePassTags keeps the change from producing the tag itself.
 export function reviewLensPrompt(config: Config, lens?: Lens): string {
   const text =
-    lens?.kind === "specialist" ? lensSection(lens) : lens?.kind === "custom" ? customSection(lens) : rulesSection(config);
+    lens?.members ? groupSection(lens) : lens?.kind === "specialist" ? lensSection(lens) : lens?.kind === "custom" ? customSection(lens) : rulesSection(config);
   return text ? `<${PASS_TAG}>\n${text}\n</${PASS_TAG}>` : "";
 }
 

@@ -31,6 +31,10 @@ const llmShape = {
   // cheaper walkthrough or stronger verifier still has somewhere to go.
   walkthroughModel: modelString.nullable(),
   verifyModel: modelString.nullable(),
+  // For deep review specialist passes. They ask narrow questions, so a
+  // cheaper model can answer them while the general pass and verification
+  // keep the stronger one.
+  specialistModel: modelString.nullable(),
   temperature: z.number().min(0).max(1),
   maxTokens: z.number().int().min(1000).max(64000),
   // Prompt token ceiling; null derives it from the model's context window.
@@ -78,6 +82,12 @@ export const SPECIALISTS = ["naming", "invariants", "boundaries", "contracts", "
 export const specialistSchema = z.enum(SPECIALISTS);
 export type Specialist = z.infer<typeof specialistSchema>;
 export const CONTEXT_MODES = ["static", "agentic"] as const;
+// grouped: the specialists share a few passes (llm/lenses.ts SPECIALIST_GROUPS),
+// each finding naming its specialist; separate: one pass per specialist.
+export const DEEP_PASS_MODES = ["grouped", "separate"] as const;
+// all: every specialist reviews every chunk; relevant: a specialist skips a
+// chunk that cannot hold its kind of defect (llm/lenses.ts specialistApplies).
+export const DEEP_SCOPES = ["all", "relevant"] as const;
 
 const deepShape = {
   // "auto" runs the specialists only on a change whose reviewed files touch
@@ -96,6 +106,10 @@ const deepShape = {
     .array(specialistSchema)
     .min(1)
     .refine((list) => new Set(list).size === list.length, "List each specialist once"),
+  // Every specialist pass resends the chunk's whole prefix, so grouping them
+  // pays for it a few times instead of once per specialist.
+  passes: z.enum(DEEP_PASS_MODES),
+  scope: z.enum(DEEP_SCOPES),
 };
 
 // Caps on one agentic pass (review.context: agentic).
@@ -623,6 +637,7 @@ export const DEFAULT_CONFIG: Config = {
     fallbackModels: [],
     walkthroughModel: null,
     verifyModel: null,
+    specialistModel: null,
     temperature: 0.2,
     maxTokens: 8000,
     contextBudget: null,
@@ -653,7 +668,7 @@ export const DEFAULT_CONFIG: Config = {
     toolFindingsBlock: false,
     context: "static",
     agent: { maxSteps: 8, maxToolTokens: 30_000, maxSearches: 5 },
-    deep: { enabled: false, autoOn: [...RISK_KINDS], specialists: [...SPECIALISTS] },
+    deep: { enabled: false, autoOn: [...RISK_KINDS], specialists: [...SPECIALISTS], passes: "grouped", scope: "all" },
     agentFiles: { enabled: false, maxChars: 8000 },
   },
   // The quiet setup the Display tab offers as its Standard preset: findings

@@ -2,21 +2,26 @@
 // the case's expectations. Costs money, so it is never part of `npm test`.
 //
 //   npm run eval -- --model anthropic/claude-sonnet-5-5 [--case a,b] [--out file]
-//                   [--thinking off|low|medium|high] [--context static|agentic] [--deep] [--compare]
+//                   [--thinking off|low|medium|high] [--context static|agentic] [--deep] [--deep-passes grouped|separate]
+//                   [--compare]
 //
 // --compare reviews every case twice, once with thinking off and static
 // context and once with the settings given (thinking defaults to medium), and
 // prints recall and cost side by side. With --deep it compares deep review
 // instead: both runs use the thinking and context given, the first without
 // the specialists and the second with them, and each specialist's hits, false
-// positives and cost are listed.
+// positives and cost are listed. With --deep and --deep-passes, --compare
+// keeps deep review on in both runs and compares the other pass mode
+// (baseline) with the one given (candidate), so --deep-passes grouped measures
+// grouping against separate passes; --deep-passes alone, without --compare,
+// sets how a deep run shares its passes.
 //
 // See README "Review quality evals" for the options and how to add a case.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { parseArgs } from "node:util";
-import { CONTEXT_MODES, DEFAULT_CONFIG, THINKING_LEVELS } from "../src/review/config/schema.ts";
+import { CONTEXT_MODES, DEEP_PASS_MODES, DEFAULT_CONFIG, THINKING_LEVELS } from "../src/review/config/schema.ts";
 import { createGenerateAgentic } from "../src/review/llm/agentic.ts";
 import { memoryLedger } from "../src/review/llm/capabilities.ts";
 import type { ThinkingLevel } from "../src/review/llm/thinking.ts";
@@ -46,6 +51,7 @@ const { values: args } = parseArgs({
     context: { type: "string" },
     compare: { type: "boolean", default: false },
     deep: { type: "boolean", default: false },
+    "deep-passes": { type: "string" },
   },
 });
 
@@ -159,6 +165,7 @@ async function main() {
   }
   const thinking = oneOf("thinking", args.thinking, THINKING_LEVELS);
   const context = oneOf("context", args.context, CONTEXT_MODES);
+  const deepPasses = oneOf("deep-passes", args["deep-passes"], DEEP_PASS_MODES);
   const options: EvalOptions = {
     model,
     concurrency: positiveInt("concurrency", args.concurrency!, 1),
@@ -166,10 +173,21 @@ async function main() {
     ...(args.price ? { price: parsePrice(args.price) } : {}),
   };
   const cases = loadCorpus(args.case?.split(",").map((id) => id.trim()).filter(Boolean));
-  type Setting = { label: string; thinking?: ThinkingLevel; context?: EvalOptions["context"]; deep?: boolean };
+  type Setting = {
+    label: string;
+    thinking?: ThinkingLevel;
+    context?: EvalOptions["context"];
+    deep?: boolean;
+    deepPasses?: EvalOptions["deepPasses"];
+  };
   const given = { ...(thinking ? { thinking } : {}), ...(context ? { context } : {}) };
   const settings: Setting[] =
-    args.compare && args.deep
+    args.compare && args.deep && deepPasses
+      ? [
+          { label: "baseline", ...given, deep: true, deepPasses: deepPasses === "grouped" ? "separate" : "grouped" },
+          { label: "candidate", ...given, deep: true, deepPasses },
+        ]
+      : args.compare && args.deep
       ? [
           { label: "baseline", ...given, deep: false },
           { label: "candidate", ...given, deep: true },
@@ -179,7 +197,7 @@ async function main() {
             { label: "baseline", thinking: "off", context: "static" },
             { label: "candidate", thinking: thinking ?? "medium", context: context ?? "static" },
           ]
-        : [{ label: "run", ...given, ...(args.deep ? { deep: true } : {}) }];
+        : [{ label: "run", ...given, ...(args.deep ? { deep: true } : {}), ...(deepPasses ? { deepPasses } : {}) }];
 
   const startedAt = new Date();
   const runs: (EvalRun & Setting)[] = [];
@@ -188,6 +206,7 @@ async function main() {
       setting.thinking && `thinking ${setting.thinking}`,
       setting.context && `${setting.context} context`,
       setting.deep !== undefined && (setting.deep ? "deep review" : "no deep review"),
+      setting.deepPasses && `${setting.deepPasses} specialist passes`,
     ]
       .filter(Boolean)
       .join(", ");
@@ -206,6 +225,7 @@ async function main() {
         ...(setting.thinking ? { thinking: setting.thinking } : {}),
         ...(setting.context ? { context: setting.context } : {}),
         ...(setting.deep !== undefined ? { deep: setting.deep } : {}),
+        ...(setting.deepPasses ? { deepPasses: setting.deepPasses } : {}),
       },
     );
     printRun(run);

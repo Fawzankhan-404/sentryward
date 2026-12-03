@@ -9,7 +9,7 @@ import {
   evidenceSchema,
   severitySchema,
 } from "../core/severity.ts";
-import type { Config } from "../config/schema.ts";
+import { SPECIALISTS, type Config } from "../config/schema.ts";
 import { CLAIM_KINDS, type Claim } from "../core/models.ts";
 
 // What the model is asked to return. Numeric ranges and string lengths are
@@ -55,8 +55,10 @@ export const modelFindingSchema = z.object({
     .nullable()
     .describe("The checkable fact the finding rests on, or null"),
 });
-// claim is absent from a reply when review.check_claims is off.
-export type ModelFinding = Omit<z.infer<typeof modelFindingSchema>, "claim"> & { claim?: Claim | null };
+// claim is absent from a reply when review.check_claims is off; lens is only
+// asked of a review with grouped specialist passes, naming the specialist
+// that found it (null from the general pass, or when the model leaves it out).
+export type ModelFinding = Omit<z.infer<typeof modelFindingSchema>, "claim"> & { claim?: Claim | null; lens?: string | null };
 
 export const reviewOutputSchema = z.object({
   findings: z.array(modelFindingSchema),
@@ -70,7 +72,24 @@ export interface ReviewOutput {
 
 // The schema a review pass asks for. The claim field is only described while
 // claims are checked, so a disabled check costs no prompt or output tokens.
-export function reviewOutputSchemaFor(config: Config): z.ZodType<ReviewOutput> {
+// lensField: a review with grouped specialist passes also asks each finding
+// which specialist found it. Every pass of that review gets the field, the
+// general one included: the schema is written into the system prompt, so one
+// differing schema would break the prefix the passes over a chunk share in
+// the cache. The pipeline checks the answer against the pass's members.
+const lensSchema = z
+  .enum(SPECIALISTS)
+  .nullable()
+  .describe("In a grouped deep review pass, the specialist the finding belongs to; null otherwise");
+const reviewOutputWithLensSchema = z.object({ findings: z.array(modelFindingSchema.extend({ lens: lensSchema })) });
+const reviewOutputWithLensWithoutClaimSchema = z.object({
+  findings: z.array(modelFindingSchema.omit({ claim: true }).extend({ lens: lensSchema })),
+});
+
+export function reviewOutputSchemaFor(config: Config, lensField = false): z.ZodType<ReviewOutput> {
+  if (lensField) {
+    return (config.review.checkClaims ? reviewOutputWithLensSchema : reviewOutputWithLensWithoutClaimSchema) as z.ZodType<ReviewOutput>;
+  }
   return config.review.checkClaims ? reviewOutputSchema : reviewOutputWithoutClaimSchema;
 }
 
@@ -268,14 +287,19 @@ function repairClaim(value: unknown): unknown {
   return kind && typeof claim.subject === "string" && claim.subject.trim() ? { kind, subject: claim.subject.trim() } : null;
 }
 
-// One malformed finding must not cost the whole pass.
+// One malformed finding must not cost the whole pass. A finding's lens (asked
+// only of a review with grouped passes) is kept when it names a specialist and
+// cleared otherwise; the pipeline files it under one of the pass's members.
 export function repairReviewOutput(raw: unknown): unknown {
   const findings = record(raw).findings;
   if (!Array.isArray(findings)) return raw;
   return {
     findings: findings.flatMap((entry) => {
       const parsed = modelFindingSchema.safeParse(repairFinding(entry));
-      return parsed.success ? [parsed.data] : [];
+      if (!parsed.success) return [];
+      const lens = record(entry).lens;
+      if (lens === undefined) return [parsed.data];
+      return [{ ...parsed.data, lens: typeof lens === "string" && (SPECIALISTS as readonly string[]).includes(lens) ? lens : null }];
     }),
   };
 }

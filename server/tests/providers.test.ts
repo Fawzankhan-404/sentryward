@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { memoryLedger } from "../src/review/llm/capabilities.ts";
-import { callUsage, createGenerate, missingKeys } from "../src/review/llm/providers.ts";
+import { DEFAULT_CONFIG } from "../src/review/config/schema.ts";
+import { callUsage, createGenerate, missingKeys, modelChain } from "../src/review/llm/providers.ts";
 import { fetchStub } from "./helpers/fetchStub.ts";
 
 afterEach(() => {
@@ -238,6 +239,79 @@ describe("createGenerate with an endpoint", () => {
 // The reply 9router gave to a strict json_schema request: it dropped the schema.
 const PROSE_REPLY =
   "Added a null check in `UserService.php` before accessing `$user->email`, preventing null-reference errors when no user is found.";
+
+describe("OpenAI prompt cache key", () => {
+  const url = /^http:\/\/router\.test\/v1\/chat\/completions$/;
+
+  it("sends the key behind a proxy, next to the thinking options", async () => {
+    const { fetch, calls } = fetchStub([streamRoute(url, '{"ok":true}')]);
+    vi.stubGlobal("fetch", fetch);
+
+    await createGenerate({}, { baseUrl: "http://router.test/v1" })({
+      ...request("openai/cx/gpt-x"),
+      cacheKey: "sw-abc",
+      thinking: "high",
+    });
+
+    const body = JSON.parse(calls[0]!.body!);
+    expect(body.prompt_cache_key).toBe("sw-abc");
+    expect(body.reasoning_effort).toBeDefined();
+  });
+
+  it("sends the key to the official API", async () => {
+    const { fetch, calls } = fetchStub([{ method: "POST", url: /^https:\/\/api\.openai\.com\/v1\/responses$/, status: 400 }]);
+    vi.stubGlobal("fetch", fetch);
+
+    await expect(createGenerate({ openai: "sk-real" })({ ...request("openai/gpt-5.5"), cacheKey: "sw-abc" })).rejects.toThrow();
+
+    expect(JSON.parse(calls[0]!.body!).prompt_cache_key).toBe("sw-abc");
+  });
+
+  it("calls again without the key when a gateway refuses it", async () => {
+    const { fetch, calls } = fetchStub([
+      { method: "POST", url, status: 400, body: { error: { message: "Unrecognized request argument: prompt_cache_key" } }, times: 1 },
+      streamRoute(url, '{"ok":true}'),
+    ]);
+    vi.stubGlobal("fetch", fetch);
+
+    const response = await createGenerate({}, { baseUrl: "http://router.test/v1" })({
+      ...request("openai/cx/gpt-x"),
+      cacheKey: "sw-abc",
+    });
+
+    expect(response.object).toEqual({ ok: true });
+    expect(calls).toHaveLength(2);
+    expect(JSON.parse(calls[1]!.body!).prompt_cache_key).toBeUndefined();
+    expect(response.failedAttempts).toHaveLength(1);
+  });
+
+  it("is not sent to providers that do not read it", async () => {
+    const { fetch, calls } = fetchStub([
+      { method: "POST", url: /^http:\/\/router\.test\/v1\/messages$/, status: 400 },
+      streamRoute(/^http:\/\/ollama\.test\/v1\/chat\/completions$/, '{"ok":true}'),
+    ]);
+    vi.stubGlobal("fetch", fetch);
+
+    await expect(
+      createGenerate({}, { baseUrl: "http://router.test/v1" })({ ...request("anthropic/claude-sonnet-5-5"), cacheKey: "sw-abc" }),
+    ).rejects.toThrow();
+    await createGenerate({}, undefined, { ollama: "http://ollama.test/v1" })({ ...request("ollama/qwen3"), cacheKey: "sw-abc" });
+
+    expect(calls.every((call) => !call.body!.includes("sw-abc"))).toBe(true);
+  });
+});
+
+describe("modelChain", () => {
+  it("runs specialists on their own model, then the review model's fallbacks", () => {
+    const llm = { ...DEFAULT_CONFIG.llm, fallbackModels: ["openai/gpt-5"] };
+    expect(modelChain(llm, "specialist")).toEqual([llm.model, "openai/gpt-5"]);
+    expect(modelChain({ ...llm, specialistModel: "anthropic/claude-haiku-5-5" }, "specialist")).toEqual([
+      "anthropic/claude-haiku-5-5",
+      "openai/gpt-5",
+    ]);
+    expect(modelChain({ ...llm, specialistModel: "anthropic/claude-haiku-5-5" }, "review")[0]).toBe(llm.model);
+  });
+});
 
 describe("createGenerate behind a proxy", () => {
   const router = () => createGenerate({}, { baseUrl: "http://router.test/v1", apiKey: "router-key" });

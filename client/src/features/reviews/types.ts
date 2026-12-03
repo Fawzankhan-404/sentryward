@@ -208,6 +208,9 @@ export interface ReviewResult {
   // areas considered by the decision. `matched` can be non-empty with
   // `ran: false` when risk fit only the standard-pass plan.
   deepAuto?: { ran: boolean; matched: RiskyArea[] }
+  // Specialists a review with review.deep.scope "relevant" left out of a
+  // pass whose files cannot hold their kind of defect.
+  skippedPasses?: { chunk: number; lens: string }[]
   // Coding-agent instruction files the review passes were shown as guidance
   // (review.agentFiles), as repository paths.
   agentFiles?: string[]

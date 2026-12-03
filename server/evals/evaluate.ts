@@ -1,5 +1,5 @@
 import { resolveConfig } from "../src/review/config/resolve.ts";
-import type { CONTEXT_MODES, Config } from "../src/review/config/schema.ts";
+import type { CONTEXT_MODES, Config, DEEP_PASS_MODES } from "../src/review/config/schema.ts";
 import type { LlmUsage, ReviewStatus } from "../src/review/core/models.ts";
 import { mapLimit } from "../src/review/core/mapLimit.ts";
 import type { GenerateAgentic } from "../src/review/llm/agentic.ts";
@@ -22,6 +22,8 @@ export interface EvalOptions {
   context?: (typeof CONTEXT_MODES)[number];
   // Deep review (review.deep) on or off for every case.
   deep?: boolean;
+  // How the specialists share passes (review.deep.passes) when deep review runs.
+  deepPasses?: (typeof DEEP_PASS_MODES)[number];
 }
 
 // The model calls a run makes: agentic passes need their own.
@@ -69,7 +71,7 @@ export interface EvalRun {
 export function caseConfig(
   evalCase: EvalCase,
   model: string,
-  settings: Pick<EvalOptions, "thinking" | "context" | "deep"> = {},
+  settings: Pick<EvalOptions, "thinking" | "context" | "deep" | "deepPasses"> = {},
 ): Config {
   return resolveConfig({
     trigger: {
@@ -83,7 +85,15 @@ export function caseConfig(
       review: {
         ...evalCase.config.review,
         ...(settings.context ? { context: settings.context } : {}),
-        ...(settings.deep !== undefined ? { deep: { ...evalCase.config.review?.deep, enabled: settings.deep } } : {}),
+        ...(settings.deep !== undefined || settings.deepPasses
+          ? {
+              deep: {
+                ...evalCase.config.review?.deep,
+                ...(settings.deep !== undefined ? { enabled: settings.deep } : {}),
+                ...(settings.deepPasses ? { passes: settings.deepPasses } : {}),
+              },
+            }
+          : {}),
       },
     },
   }).config;
