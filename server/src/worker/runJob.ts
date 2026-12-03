@@ -434,11 +434,14 @@ async function runClaimedJob(job: ReviewJob, deps: RunJobDeps, progress: Progres
   // A trial is read for its reviewer's findings, so it skips the walkthrough
   // rather than pay for a summary nobody will see posted.
   const walkthrough = !job.trial && walkthroughEnabled(job.trigger, config, changeSet.isDraft);
-  // Only the models this review will call are checked, so a walkthrough or
-  // verify model left set while that pass is off does not fail the job.
+  // Only the models this review will call are checked, so a walkthrough,
+  // verify or specialist model left set while that pass is off does not fail
+  // the job. Deep review on "auto" may run the specialists, so it counts as on;
+  // config already holds a run's own request for a deep review.
   const primary = [modelChain(config.llm, "review")[0]];
   if (walkthrough) primary.push(modelChain(config.llm, "walkthrough")[0]);
   if (verifies(config)) primary.push(modelChain(config.llm, "verify")[0]);
+  if (config.review.deep.enabled !== false) primary.push(modelChain(config.llm, "specialist")[0]);
   const models = [...new Set(primary)];
 
   // Prices are loaded before any model call, so a failed lookup ends the job
@@ -455,7 +458,14 @@ async function runClaimedJob(job: ReviewJob, deps: RunJobDeps, progress: Progres
   // reason, a refused fallback is left out as an unkeyed one is. The repository
   // file can name any model, so this is checked here rather than on save.
   const policy = await (deps.policyFor ?? policyFor)(repo.connection.workspaceId);
-  const configured = [...modelChain(config.llm, "review"), ...modelChain(config.llm, "walkthrough"), ...modelChain(config.llm, "verify")];
+  // The guard fails closed on a model it never checked, so every model a
+  // pass may be routed to is listed, the specialists' included.
+  const configured = [
+    ...modelChain(config.llm, "review"),
+    ...modelChain(config.llm, "walkthrough"),
+    ...modelChain(config.llm, "verify"),
+    ...modelChain(config.llm, "specialist"),
+  ];
   const guard = await guardModels(policy, [...models, ...keyed, ...configured], endpoint, baseUrls, deps.resolveHost);
   const refused = models.find((model) => guard.rejected.has(model));
   if (refused) throw guard.rejected.get(refused)!;

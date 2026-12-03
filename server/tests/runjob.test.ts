@@ -706,6 +706,60 @@ describe("runJob", () => {
     expect(stored.status).toBe("completed");
   });
 
+  it("rejects a specialist model that cannot use the selected official connection", async () => {
+    const job = await claimedJob();
+    await prisma.repository.update({
+      where: { id: repositoryId },
+      data: { settings: { llm: { specialistModel: "openai/gpt-5" }, review: { deep: { enabled: true } } } },
+    });
+    const { runDeps, model } = deps({}, { code_review: { findings: [] }, walkthrough: WALKTHROUGH });
+
+    await expect(runJob(job, runDeps)).rejects.toThrow(/anthropic LLM connection.*cannot run model openai\/gpt-5/);
+    expect(model.requests).toHaveLength(0);
+  });
+
+  it("ignores a specialist model it cannot run while deep review is off", async () => {
+    const job = await claimedJob();
+    await prisma.repository.update({
+      where: { id: repositoryId },
+      data: { settings: { llm: { specialistModel: "openai/gpt-5" } } },
+    });
+    const { runDeps } = deps({}, { code_review: { findings: [] }, walkthrough: WALKTHROUGH });
+
+    await runJob(job, runDeps);
+
+    const stored = await prisma.reviewJob.findUniqueOrThrow({ where: { id: job.id } });
+    expect(stored.status).toBe("completed");
+  });
+
+  it("runs the specialists on the specialist model, cleared by the privacy guard", async () => {
+    const job = await claimedJob();
+    await prisma.repository.update({
+      where: { id: repositoryId },
+      data: {
+        settings: {
+          llm: { specialistModel: "anthropic/claude-haiku-5-5" },
+          review: { deep: { enabled: true, specialists: ["tests"] } },
+        },
+      },
+    });
+    const { runDeps, model } = deps({}, { code_review: { findings: [] }, walkthrough: WALKTHROUGH });
+
+    await runJob(job, runDeps);
+
+    const stored = await prisma.reviewJob.findUniqueOrThrow({ where: { id: job.id } });
+    expect(stored.status).toBe("completed");
+    const result = stored.result as ReviewResult;
+    // Unchecked, the guard would refuse every specialist call and leave the
+    // review partial.
+    expect(result.status).toBe("completed");
+    const passes = model.requests.filter((request) => request.schemaName === "code_review");
+    expect(passes.map((request) => request.model)).toContain("anthropic/claude-haiku-5-5");
+    expect(result.usage.filter((call) => call.lens === "tests").map((call) => call.model)).toEqual([
+      "anthropic/claude-haiku-5-5",
+    ]);
+  });
+
   it("sends every model call to the endpoint with the chosen key", async () => {
     const job = await claimedJob();
     const baseUrl = "http://host.docker.internal:20128/v1";
@@ -2708,6 +2762,29 @@ describe("privacy policy", () => {
     expect(stored.status).toBe("completed");
     const review = (await auditRows(job.id)).find((row) => row.purpose === "review");
     expect(review).toMatchObject({ host: "llm.internal:4000", outcome: "ok" });
+  });
+
+  it("fails before any model call when the specialist model's provider is not allowed", async () => {
+    const job = await claimedJob();
+    await prisma.repository.update({
+      where: { id: repositoryId },
+      data: { settings: { llm: { specialistModel: "openai/gpt-5" }, review: { deep: { enabled: true } } } },
+    });
+    const { runDeps, model, published } = deps({}, { code_review: { findings: [] } });
+
+    await expect(
+      runJob(job, {
+        ...runDeps,
+        credentialsFor: async () => ({
+          keys: {},
+          baseUrls: {},
+          connections: { anthropic: { apiKey: "k", baseUrl: "https://proxy.example.com/v1" } },
+        }),
+        policyFor: policy({}, { allowedProviders: ["anthropic"] }),
+      }),
+    ).rejects.toThrow(/^Blocked by privacy policy: provider "openai" \(model openai\/gpt-5\)/);
+    expect(model.requests).toHaveLength(0);
+    expect(published.summaries).toEqual([]);
   });
 
   it("leaves out a fallback the policy refuses, with a warning", async () => {

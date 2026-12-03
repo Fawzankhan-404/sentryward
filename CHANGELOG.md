@@ -19,7 +19,8 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   specialist on every pass. `llm.specialist_model` runs the specialists on
   their own model while the general pass and verification keep `llm.model`;
   its first pass over each chunk warms that model's prompt cache for the
-  others. Both are on the Finding Types and LLM Config tabs.
+  others. Like the verify model, it is checked for a key, the connection and
+  the privacy policy before the review starts whenever deep review may run. Both are on the Finding Types and LLM Config tabs.
 - OpenAI calls that share a prefix (the passes over one chunk, and every step
   of an agentic pass) send a `prompt_cache_key` hashed from the change and
   chunk, so OpenAI and compatible gateways can serve the shared prefix from
