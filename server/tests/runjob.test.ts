@@ -732,6 +732,25 @@ describe("runJob", () => {
     expect(stored.status).toBe("completed");
   });
 
+  it("skips a specialist model it cannot run with deep review on auto, with a warning", async () => {
+    const job = await claimedJob();
+    await prisma.repository.update({
+      where: { id: repositoryId },
+      data: { settings: { llm: { specialistModel: "openai/gpt-5" }, review: { deep: { enabled: "auto" } } } },
+    });
+    const { runDeps, model } = deps({}, { code_review: { findings: [] }, walkthrough: WALKTHROUGH });
+
+    await runJob(job, runDeps);
+
+    const stored = await prisma.reviewJob.findUniqueOrThrow({ where: { id: job.id } });
+    expect(stored.status).toBe("completed");
+    const result = stored.result as unknown as ReviewResult;
+    expect(result.warnings.join("\n")).toContain(
+      "Specialist model openai/gpt-5 skipped: the anthropic LLM connection uses its official API and cannot run it; the deep review specialists use llm.model",
+    );
+    expect(model.requests.map((request) => request.model)).not.toContain("openai/gpt-5");
+  });
+
   it("runs the specialists on the specialist model, cleared by the privacy guard", async () => {
     const job = await claimedJob();
     await prisma.repository.update({
@@ -2785,6 +2804,33 @@ describe("privacy policy", () => {
     ).rejects.toThrow(/^Blocked by privacy policy: provider "openai" \(model openai\/gpt-5\)/);
     expect(model.requests).toHaveLength(0);
     expect(published.summaries).toEqual([]);
+  });
+
+  it("skips a specialist model the policy refuses with deep review on auto, with a warning", async () => {
+    const job = await claimedJob();
+    await prisma.repository.update({
+      where: { id: repositoryId },
+      data: { settings: { llm: { specialistModel: "openai/gpt-5" }, review: { deep: { enabled: "auto" } } } },
+    });
+    const { runDeps, model } = deps({}, { code_review: { findings: [] } });
+
+    await runJob(job, {
+      ...runDeps,
+      credentialsFor: async () => ({
+        keys: {},
+        baseUrls: {},
+        connections: { anthropic: { apiKey: "k", baseUrl: "https://proxy.example.com/v1" } },
+      }),
+      policyFor: policy({}, { allowedProviders: ["anthropic"] }),
+    });
+
+    const stored = await prisma.reviewJob.findUniqueOrThrow({ where: { id: job.id } });
+    expect(stored.status).toBe("completed");
+    const result = stored.result as unknown as ReviewResult;
+    expect(result.warnings.join("\n")).toContain(
+      "Specialist model openai/gpt-5 skipped: Blocked by privacy policy: provider \"openai\"",
+    );
+    expect(model.requests.map((request) => request.model)).not.toContain("openai/gpt-5");
   });
 
   it("leaves out a fallback the policy refuses, with a warning", async () => {

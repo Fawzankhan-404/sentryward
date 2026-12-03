@@ -436,13 +436,20 @@ async function runClaimedJob(job: ReviewJob, deps: RunJobDeps, progress: Progres
   const walkthrough = !job.trial && walkthroughEnabled(job.trigger, config, changeSet.isDraft);
   // Only the models this review will call are checked, so a walkthrough,
   // verify or specialist model left set while that pass is off does not fail
-  // the job. Deep review on "auto" may run the specialists, so it counts as on;
-  // config already holds a run's own request for a deep review.
+  // the job; config already holds a run's own request for a deep review.
+  // Deep review on "auto" may never run the specialists, so there their own
+  // model is optional: one that cannot be called (no key, the wrong official
+  // connection, refused by the privacy policy) is dropped with a warning and
+  // the specialists use llm.model, rather than failing every review.
   const primary = [modelChain(config.llm, "review")[0]];
   if (walkthrough) primary.push(modelChain(config.llm, "walkthrough")[0]);
   if (verifies(config)) primary.push(modelChain(config.llm, "verify")[0]);
-  if (config.review.deep.enabled !== false) primary.push(modelChain(config.llm, "specialist")[0]);
+  const specialistModel = modelChain(config.llm, "specialist")[0];
+  if (config.review.deep.enabled === true) primary.push(specialistModel);
   const models = [...new Set(primary)];
+  const optionalSpecialist =
+    config.review.deep.enabled === "auto" && !models.includes(specialistModel) ? specialistModel : undefined;
+  const specialistInstead = "the deep review specialists use llm.model";
 
   // Prices are loaded before any model call, so a failed lookup ends the job
   // before tokens are spent rather than losing a review already paid for.
@@ -450,7 +457,18 @@ async function runClaimedJob(job: ReviewJob, deps: RunJobDeps, progress: Progres
     deps.credentialsFor(repo.connection.workspaceId),
     priceOverridesFor(repo.connection.workspaceId),
   ]);
-  const { keys, baseUrls, endpoint, fallbackModels: keyed, warnings: llmWarnings } = resolveLlm(config, models, credentials);
+  const {
+    keys,
+    baseUrls,
+    endpoint,
+    fallbackModels: keyed,
+    optional: usableSpecialist,
+    warnings: llmWarnings,
+  } = resolveLlm(config, models, credentials, {
+    optional: optionalSpecialist ? [optionalSpecialist] : [],
+    optionalLabel: "Specialist model",
+    optionalInstead: specialistInstead,
+  });
   const warnings = [...loaded.warnings, ...llmWarnings];
 
   // The privacy policy is checked against every model this run may call before
@@ -474,7 +492,16 @@ async function runClaimedJob(job: ReviewJob, deps: RunJobDeps, progress: Progres
     if (violation) warnings.push(`Fallback model ${model} skipped: ${violation.message}`);
     return !violation;
   });
-  const reviewConfig: Config = { ...config, llm: { ...config.llm, fallbackModels } };
+  let keepSpecialist = !optionalSpecialist || usableSpecialist.length > 0;
+  const specialistViolation = optionalSpecialist && keepSpecialist ? guard.rejected.get(optionalSpecialist) : undefined;
+  if (specialistViolation) {
+    warnings.push(`Specialist model ${optionalSpecialist} skipped: ${specialistViolation.message}; ${specialistInstead}`);
+    keepSpecialist = false;
+  }
+  const reviewConfig: Config = {
+    ...config,
+    llm: { ...config.llm, fallbackModels, ...(keepSpecialist ? {} : { specialistModel: null }) },
+  };
   const audit: AuditContext = {
     workspaceId: repo.connection.workspaceId,
     workspaceName: repo.connection.workspace.name,

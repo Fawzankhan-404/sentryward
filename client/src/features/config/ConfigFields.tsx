@@ -424,10 +424,10 @@ const CHOICE_INFO: Record<
   deepPasses: {
     label: "Specialist passes",
     description:
-      "Grouped runs the specialists in three shared passes per part of the change, each finding naming its specialist; Separate gives each specialist a pass of its own. Every pass resends the whole diff and context, so grouped costs far fewer input tokens.",
+      "Separate, the default, gives each specialist a pass of its own. Grouped runs them in three shared passes per part of the change, each finding naming its specialist. Every pass resends the whole diff and context, so grouped costs far fewer input tokens, but it is not yet measured to find as much as separate passes.",
     options: [
-      { value: "grouped", label: "Grouped (3 passes)" },
       { value: "separate", label: "Separate (one per specialist)" },
+      { value: "grouped", label: "Grouped (3 passes)" },
     ],
   },
   deepScope: {

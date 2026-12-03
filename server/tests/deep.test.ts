@@ -70,7 +70,7 @@ describe("deep review config", () => {
       enabled: false,
       autoOn: ["auth", "database", "api"],
       specialists: ["naming", "invariants", "boundaries", "contracts", "tests", "leaks", "consistency"],
-      passes: "grouped",
+      passes: "separate",
       scope: "all",
     });
     expect(lensesFor(config()).map((lens) => lens.id)).toEqual(["general"]);
@@ -85,7 +85,7 @@ describe("deep review config", () => {
       enabled: true,
       autoOn: ["auth", "database", "api"],
       specialists: ["tests"],
-      passes: "grouped",
+      passes: "separate",
       scope: "all",
     });
     expect(resolved.sources["review.deep.enabled"]).toBe("trigger");
@@ -657,12 +657,14 @@ describe("mergeAcrossLenses", () => {
       finding({ reviewer: "leaks", title: "b overflows for very large a", fingerprint: "2" }),
     ];
     // naming and leaks share a call when grouped (the default): two reports.
-    const grouped = mergeAcrossLenses(twins, config());
+    const groupedConfig = config({ review: { deep: { passes: "grouped" } } });
+    const grouped = mergeAcrossLenses(twins, groupedConfig);
     expect(grouped.merged).toBe(0);
     expect(grouped.findings).toHaveLength(2);
-    expect(candidateGroups(twins, (f) => new Set([f.reviewer]), passKey(config()))).toEqual([]);
+    expect(candidateGroups(twins, (f) => new Set([f.reviewer]), passKey(groupedConfig))).toEqual([]);
 
-    const separate = config({ review: { deep: { passes: "separate" } } });
+    // The default.
+    const separate = config();
     expect(mergeAcrossLenses(twins, separate).merged).toBe(1);
     expect(candidateGroups(twins, (f) => new Set([f.reviewer]), passKey(separate))).toHaveLength(1);
 
@@ -772,7 +774,7 @@ describe("mergeAcrossLenses", () => {
 describe("grouped specialist passes", () => {
   const all = [...SPECIALISTS];
   const grouped = (specialists: Config["review"]["deep"]["specialists"], override: ConfigOverride = {}) =>
-    config({ ...override, review: { ...override.review, deep: { enabled: true, specialists, ...override.review?.deep } } });
+    config({ ...override, review: { ...override.review, deep: { enabled: true, specialists, passes: "grouped", ...override.review?.deep } } });
 
   it("puts every specialist in exactly one group", () => {
     expect(SPECIALIST_GROUPS.flat().sort()).toEqual([...SPECIALISTS].sort());
@@ -966,11 +968,11 @@ describe("specialist scope", () => {
   });
 
   it("narrows a group to its applying members", () => {
-    const [, , crossFile] = specialistLenses(config({ review: { deep: { enabled: true } } }));
+    const [, , crossFile] = specialistLenses(config({ review: { deep: { enabled: true, passes: "grouped" } } }));
     expect(scopedSpecialistPass(crossFile!, ["src/app.ts"], 2)).toBe(crossFile);
     expect(scopedSpecialistPass(crossFile!, ["src/app.test.ts"], 1)?.id).toBe("tests");
     expect(scopedSpecialistPass(crossFile!, ["README.md"], 1)).toBeUndefined();
-    const [namingLeaks] = specialistLenses(config({ review: { deep: { enabled: true } } }));
+    const [namingLeaks] = specialistLenses(config({ review: { deep: { enabled: true, passes: "grouped" } } }));
     expect(scopedSpecialistPass(namingLeaks!, ["README.md"], 1)?.id).toBe("leaks");
     expect(scopedSpecialistPass(namingLeaks!, ["config/app.yml"], 1)).toBe(namingLeaks);
   });
@@ -993,7 +995,7 @@ describe("specialist scope", () => {
   it("runs every specialist everywhere by default", async () => {
     const { generate, requests } = fakeModel({ code_review: { findings: [] } });
     const result = await runReview(
-      { changeSet: docsChange(), config: config({ review: { deep: { enabled: true } } }) },
+      { changeSet: docsChange(), config: config({ review: { deep: { enabled: true, passes: "grouped" } } }) },
       { generate },
     );
     expect(requests).toHaveLength(4);
@@ -1022,7 +1024,7 @@ describe("specialist model", () => {
         changeSet: makeChangeSet(),
         config: config({
           llm: { model: "anthropic/claude-sonnet-5-5", specialistModel: "anthropic/claude-haiku-5-5" },
-          review: { deep: { enabled: true } },
+          review: { deep: { enabled: true, passes: "grouped" } },
         }),
       },
       { generate: recording, concurrency: 3 },

@@ -1670,16 +1670,18 @@ for one kind of defect only:
   reached only through context gathering do not switch it on. A run asked for a
   deep review still gets one. The review page's sidebar says whether auto ran it
   and for which files.
-- `review.deep.passes` decides how the specialists share passes. `grouped`
-  (the default) runs them in three passes per review pass, each pairing
+- `review.deep.passes` decides how the specialists share passes. `separate`
+  (the default) gives each specialist a pass of its own. `grouped` is cheaper
+  but opt-in, as its recall against separate passes is not measured yet
+  (`npm run eval -- --compare --deep --deep-passes grouped`): it runs the
+  specialists in three passes per review pass, each pairing
   specialists that read the same things: `naming` with `leaks`, `invariants`
   with `boundaries`, and `contracts` with `consistency` and `tests`. Each
   specialist keeps its own instructions, and every finding names the
   specialist it belongs to. Every pass of such a review, the general one
   included, asks for that field, so all of them send the same system prompt
   and share the cached prefix. Two findings from one grouped pass are never
-  merged as duplicates. `separate` gives each specialist a pass of its own, as
-  before.
+  merged as duplicates.
 - `review.deep.scope: relevant` skips a specialist on a review pass whose
   kind of file its instructions do not cover. `leaks` always runs, since a
   secret can be committed in any file. A pass made only of docs keeps `leaks`
@@ -1691,7 +1693,11 @@ for one kind of defect only:
   pass.
 - `llm.specialist_model` runs the specialists on their own model, e.g. a
   cheaper one, while the general pass and verification keep `llm.model`
-  (null, the default, uses `llm.model`; the fallbacks are shared).
+  (null, the default, uses `llm.model`; the fallbacks are shared). With deep
+  review on, a specialist model without a key, outside the selected official
+  connection or refused by the privacy policy fails the review before any
+  model call. With deep review on `auto`, it is skipped with a warning and the
+  specialists use `llm.model`, so reviews that never run them do not fail.
 - **Cost:** every specialist pass resends the whole diff and context, so
   grouped specialists cost about four times a standard review and separate
   ones about eight. The general pass runs first and the specialist passes over
@@ -1886,7 +1892,7 @@ review:
     enabled: false          # true | false | auto: one more model call per pass for each specialist below
     auto_on: [auth, database, api]  # with auto: the risky changes that switch it on
     specialists: [naming, invariants, boundaries, contracts, tests, leaks, consistency]
-    passes: grouped         # grouped (3 shared passes) | separate (one per specialist)
+    passes: separate        # separate (one per specialist) | grouped (3 shared passes, cheaper)
     scope: all              # all | relevant: skip specialists on passes that cannot hold their defect
   agent_files:              # CLAUDE.md, AGENTS.md, Cursor and Copilot rules as guidance (see Coding-agent instruction files)
     enabled: false          # read from the base revision; never rules, never blocking
@@ -2760,7 +2766,7 @@ docker compose exec worker npm run eval -- --model anthropic/claude-sonnet-5-5 -
 | `--thinking` | the case's setting (`off`) | `off`, `low`, `medium` or `high` |
 | `--context` | the case's setting (`static`) | `static` or `agentic` |
 | `--deep` | the case's setting (off) | turn [deep review](#deep-review) on, and list each specialist's hits, false positives and cost |
-| `--deep-passes` | the config's (`grouped`) | `grouped` or `separate` specialist passes for a deep run; with `--compare --deep`, compare the other mode (baseline) against the one given (candidate) instead of deep review off and on |
+| `--deep-passes` | the config's (`separate`) | `grouped` or `separate` specialist passes for a deep run; with `--compare --deep`, compare the other mode (baseline) against the one given (candidate) instead of deep review off and on |
 | `--compare` | off | review every case twice, with thinking off and static context, then with `--thinking` (default `medium`) and `--context`, and print recall, precision and cost side by side. With `--deep`, compare deep review off and on instead, both with the `--thinking` and `--context` given |
 | `--out` | `server/evals/reports/<time>-<model>.json` | where to write the report |
 

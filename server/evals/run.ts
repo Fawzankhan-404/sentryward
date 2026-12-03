@@ -33,7 +33,7 @@ import {
   type ProviderBaseUrls,
 } from "../src/review/llm/providers.ts";
 import { loadCorpus } from "./corpus.ts";
-import { evaluate, type CaseReport, type EvalOptions, type EvalRun } from "./evaluate.ts";
+import { evaluate, lensTable, type CaseReport, type EvalOptions, type EvalRun } from "./evaluate.ts";
 import { DEFAULT_MATCH_OPTIONS } from "./match.ts";
 import { parsePrice } from "./pricing.ts";
 
@@ -105,31 +105,18 @@ function row(report: CaseReport): string {
 
 // What each deep review specialist or custom reviewer (a case's
 // config.reviewers) added: findings that matched an expectation, false
-// positives, and what its calls cost.
+// positives, and what its calls cost (evaluate.ts lensTable; a grouped pass's
+// row adds up its members' findings, "-" marks a row with no calls).
 function printLenses(run: EvalRun) {
-  const lenses = new Map<string, { hits: number; falsePositives: number; calls: number; costUsd: number | null }>();
-  const entry = (lens: string) => {
-    let found = lenses.get(lens);
-    if (!found) lenses.set(lens, (found = { hits: 0, falsePositives: 0, calls: 0, costUsd: 0 }));
-    return found;
-  };
-  for (const report of run.cases) {
-    for (const finding of report.score?.findings ?? []) {
-      if (!finding.reviewer) continue;
-      if (finding.outcome === "match") entry(finding.reviewer).hits += 1;
-      else entry(finding.reviewer).falsePositives += 1;
-    }
-    for (const [lens, spent] of Object.entries(report.byLens)) {
-      const found = entry(lens);
-      found.calls += spent.calls;
-      found.costUsd = found.costUsd === null || spent.costUsd === null ? null : found.costUsd + spent.costUsd;
-    }
-  }
+  const lenses = lensTable(run.cases);
   if (lenses.size === 0) return;
-  console.log(["reviewer".padEnd(16), ..."hits fp calls".split(" ").map((h) => h.padStart(7)), "cost".padStart(10)].join(" "));
+  const width = Math.max(16, ...[...lenses.keys()].map((lens) => lens.length));
+  console.log(["reviewer".padEnd(width), ..."hits fp calls".split(" ").map((h) => h.padStart(7)), "cost".padStart(10)].join(" "));
   for (const [lens, found] of [...lenses].sort(([a], [b]) => a.localeCompare(b))) {
+    const calls = found.calls === null ? "-" : String(found.calls);
+    const cost = found.calls === null ? "-" : usd(found.costUsd);
     console.log(
-      [lens.padEnd(16), ...[found.hits, found.falsePositives, found.calls].map((n) => String(n).padStart(7)), usd(found.costUsd).padStart(10)].join(" "),
+      [lens.padEnd(width), ...[String(found.hits), String(found.falsePositives), calls].map((n) => n.padStart(7)), cost.padStart(10)].join(" "),
     );
   }
   console.log("");
@@ -158,14 +145,19 @@ function printRun(run: EvalRun) {
 
 async function main() {
   const model = args.model!;
+  const thinking = oneOf("thinking", args.thinking, THINKING_LEVELS);
+  const context = oneOf("context", args.context, CONTEXT_MODES);
+  const deepPasses = oneOf("deep-passes", args["deep-passes"], DEEP_PASS_MODES);
+  // Without --deep, --compare compares thinking and context, which would
+  // quietly drop the pass mode the run was asked to measure.
+  if (deepPasses && args.compare && !args.deep) {
+    throw new Error("--deep-passes with --compare needs --deep (it compares grouped against separate deep review)");
+  }
   const baseUrls: ProviderBaseUrls = args["base-url"] ? { [providerOf(model)]: args["base-url"] } : {};
   const missing = missingKeys([model], keys, undefined, baseUrls);
   if (missing.length > 0) {
     throw new Error(`No API key for ${missing.join(", ")}: set it in the environment (the worker container has them).`);
   }
-  const thinking = oneOf("thinking", args.thinking, THINKING_LEVELS);
-  const context = oneOf("context", args.context, CONTEXT_MODES);
-  const deepPasses = oneOf("deep-passes", args["deep-passes"], DEEP_PASS_MODES);
   const options: EvalOptions = {
     model,
     concurrency: positiveInt("concurrency", args.concurrency!, 1),

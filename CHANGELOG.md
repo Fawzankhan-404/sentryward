@@ -20,7 +20,20 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   their own model while the general pass and verification keep `llm.model`;
   its first pass over each chunk warms that model's prompt cache for the
   others. Like the verify model, it is checked for a key, the connection and
-  the privacy policy before the review starts whenever deep review may run. Both are on the Finding Types and LLM Config tabs.
+  the privacy policy before the review starts when deep review is on; with
+  deep review on `auto`, a specialist model that fails those checks is skipped
+  with a warning and the specialists use `llm.model`, rather than failing
+  reviews that may never run them. Both are on the Finding Types and LLM
+  Config tabs.
+- `review.deep.passes: grouped` (opt-in) runs the deep review specialists in
+  three shared passes per chunk: `naming` with `leaks`, `invariants` with
+  `boundaries`, and `contracts` with `consistency` and `tests`. Each keeps its
+  own instructions and each finding still names its specialist, but the
+  chunk's diff and context are sent four times instead of eight with every
+  specialist selected. Every pass of a grouped review asks for the same output
+  schema, so they share the chunk's cached prompt prefix, and two findings
+  from one grouped pass are never merged as duplicates. The default,
+  `separate`, keeps one pass per specialist until grouped recall is measured.
 - OpenAI calls that share a prefix (the passes over one chunk, and every step
   of an agentic pass) send a `prompt_cache_key` hashed from the change and
   chunk, so OpenAI and compatible gateways can serve the shared prefix from
@@ -28,7 +41,8 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
 - `npm run eval -- --compare --deep --deep-passes grouped` compares grouped
   against separate specialist passes (the mode given is the candidate, the
   other the baseline); `--deep-passes` alone sets how a deep run shares its
-  passes.
+  passes, and with `--compare` but no `--deep` it is refused rather than
+  ignored.
 - `/sentryward remember <convention>`. With rule suggestions on, anyone who can
   push can comment it on a PR/MR (on the change or a diff line). The worker
   drafts one rule from it with the workspace's review model, under its privacy
@@ -822,15 +836,6 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
 
 ### Changed
 
-- Deep review now runs its specialists in three grouped passes per chunk by
-  default (`review.deep.passes: grouped`): `naming` with `leaks`, `invariants`
-  with `boundaries`, and `contracts` with `consistency` and `tests`. Each keeps
-  its own instructions and each finding still names its specialist, but the
-  chunk's diff and context are sent four times instead of eight with every
-  specialist selected. Every pass of a grouped review asks for the same output
-  schema, so they share the chunk's cached prompt prefix, and two findings
-  from one grouped pass are never merged as duplicates. `passes: separate`
-  restores one pass per specialist.
 - Review passes over the same chunk now share a cacheable prompt prefix
   (#320). The system prompt is the same for every lens, and the lens-specific
   part (a specialist's focus, a custom reviewer's instructions, or the team

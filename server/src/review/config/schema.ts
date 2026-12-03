@@ -84,6 +84,9 @@ export type Specialist = z.infer<typeof specialistSchema>;
 export const CONTEXT_MODES = ["static", "agentic"] as const;
 // grouped: the specialists share a few passes (llm/lenses.ts SPECIALIST_GROUPS),
 // each finding naming its specialist; separate: one pass per specialist.
+// Separate is the default: grouping is cheaper, but its recall against
+// separate passes is not measured yet (npm run eval -- --compare --deep
+// --deep-passes grouped), so it is opt-in.
 export const DEEP_PASS_MODES = ["grouped", "separate"] as const;
 // all: every specialist reviews every chunk; relevant: a specialist skips a
 // chunk that cannot hold its kind of defect (llm/lenses.ts specialistApplies).
@@ -668,7 +671,7 @@ export const DEFAULT_CONFIG: Config = {
     toolFindingsBlock: false,
     context: "static",
     agent: { maxSteps: 8, maxToolTokens: 30_000, maxSearches: 5 },
-    deep: { enabled: false, autoOn: [...RISK_KINDS], specialists: [...SPECIALISTS], passes: "grouped", scope: "all" },
+    deep: { enabled: false, autoOn: [...RISK_KINDS], specialists: [...SPECIALISTS], passes: "separate", scope: "all" },
     agentFiles: { enabled: false, maxChars: 8000 },
   },
   // The quiet setup the Display tab offers as its Standard preset: findings

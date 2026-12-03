@@ -43,7 +43,7 @@ const effective = {
     toolFindingsBlock: false,
     context: "static",
     agent: { maxSteps: 8, maxToolTokens: 30000, maxSearches: 5 },
-    deep: { enabled: false, autoOn: ["auth", "database", "api"], specialists: ["naming", "tests"], passes: "grouped", scope: "all" },
+    deep: { enabled: false, autoOn: ["auth", "database", "api"], specialists: ["naming", "tests"], passes: "separate", scope: "all" },
     agentFiles: { enabled: false, maxChars: 8000 },
   },
   // The server's quiet defaults (DEFAULT_CONFIG in server/src/review/config/schema.ts).
@@ -506,7 +506,7 @@ describe("Configuration page", { timeout: 20_000 }, () => {
 
     await openTab("Finding Types")
     await userEvent.click(await screen.findByRole("combobox", { name: "Specialist passes" }))
-    await userEvent.click(screen.getByRole("option", { name: "Separate (one per specialist)" }))
+    await userEvent.click(screen.getByRole("option", { name: "Grouped (3 passes)" }))
     await userEvent.click(screen.getByRole("combobox", { name: "Specialist scope" }))
     await userEvent.click(screen.getByRole("option", { name: "Relevant parts only" }))
     await selectConnectionOnLlmTab()
@@ -517,7 +517,7 @@ describe("Configuration page", { timeout: 20_000 }, () => {
       expect(body).toMatchObject({
         settings: {
           llm: { specialistModel: "anthropic/claude-haiku-5-5" },
-          review: { deep: { passes: "separate", scope: "relevant" } },
+          review: { deep: { passes: "grouped", scope: "relevant" } },
         },
       }),
     )

@@ -58,7 +58,7 @@ const schema: ConfigSchema = {
         enabled: false,
         autoOn: ["auth", "database", "api"],
         specialists: ["naming", "tests"],
-        passes: "grouped",
+        passes: "separate",
         scope: "all",
       },
       agentFiles: { enabled: false, maxChars: 8000 },

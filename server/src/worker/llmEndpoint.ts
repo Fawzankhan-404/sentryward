@@ -14,14 +14,24 @@ export interface ResolvedLlm {
   endpoint: Endpoint | undefined;
   // The configured fallbacks that have a key; the rest are named in warnings.
   fallbackModels: string[];
+  // The `optional` models passed that can be called; the rest are named in
+  // warnings, as the fallbacks are.
+  optional: string[];
   warnings: string[];
 }
 
 // Where the models a job will call are reached, and with which keys. Throws
 // before anything is posted when a model the job needs cannot be called; only
 // the `models` passed are checked, so a model for a pass that is off never
-// fails the job.
-export function resolveLlm(config: Config, models: string[], credentials: LlmCredentials): ResolvedLlm {
+// fails the job. `optional` models are checked the same way but never throw:
+// one that cannot be called is left out with a warning (`optionalLabel` names
+// what it was for, `optionalInstead` what runs instead).
+export function resolveLlm(
+  config: Config,
+  models: string[],
+  credentials: LlmCredentials,
+  options: { optional?: string[]; optionalLabel?: string; optionalInstead?: string } = {},
+): ResolvedLlm {
   const { keys, baseUrls, connections } = credentials;
   const { connection, baseUrl, endpointKey } = config.llm;
   let endpoint: Endpoint | undefined;
@@ -62,5 +72,20 @@ export function resolveLlm(config: Config, models: string[], credentials: LlmCre
     if (!usable) warnings.push(`Fallback model ${model} skipped: no API key for its provider`);
     return usable;
   });
-  return { keys, baseUrls, endpoint, fallbackModels, warnings };
+  const official = connection && !endpoint ? connection : undefined;
+  const optional = (options.optional ?? []).filter((model) => {
+    const reason =
+      official && model.split("/")[0] !== official
+        ? `the ${official} LLM connection uses its official API and cannot run it`
+        : missingKeys([model], keys, endpoint, baseUrls).length > 0
+          ? "no API key for its provider"
+          : undefined;
+    if (reason) {
+      warnings.push(
+        `${options.optionalLabel ?? "Model"} ${model} skipped: ${reason}${options.optionalInstead ? `; ${options.optionalInstead}` : ""}`,
+      );
+    }
+    return !reason;
+  });
+  return { keys, baseUrls, endpoint, fallbackModels, optional, warnings };
 }
