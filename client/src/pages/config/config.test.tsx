@@ -12,6 +12,7 @@ const effective = {
     fallbackModels: [],
     walkthroughModel: null,
     verifyModel: null,
+    specialistModel: null,
     temperature: 0.2,
     maxTokens: 8000,
     contextBudget: null,
@@ -42,7 +43,7 @@ const effective = {
     toolFindingsBlock: false,
     context: "static",
     agent: { maxSteps: 8, maxToolTokens: 30000, maxSearches: 5 },
-    deep: { enabled: false, autoOn: ["auth", "database", "api"], specialists: ["naming", "tests"] },
+    deep: { enabled: false, autoOn: ["auth", "database", "api"], specialists: ["naming", "tests"], passes: "separate", scope: "all" },
     agentFiles: { enabled: false, maxChars: 8000 },
   },
   // The server's quiet defaults (DEFAULT_CONFIG in server/src/review/config/schema.ts).
@@ -489,6 +490,37 @@ describe("Configuration page", { timeout: 20_000 }, () => {
     await userEvent.click(screen.getByRole("button", { name: "Save global config" }))
 
     await waitFor(() => expect(body).toMatchObject({ settings: { review: { deep: { enabled: true, specialists: ["tests"] } } } }))
+  })
+
+  it("sets how deep review shares and scopes its passes, and the specialist model", async () => {
+    let body: unknown
+    mockApi(
+      globalRoutes({
+        "PUT /api/config/global": (init?: RequestInit) => {
+          body = JSON.parse(String(init?.body))
+          return jsonResponse(200, globalConfig((body as { settings: Record<string, unknown> }).settings))
+        },
+      }),
+    )
+    renderWithProviders(<App />, { route: "/configuration" })
+
+    await openTab("Finding Types")
+    await userEvent.click(await screen.findByRole("combobox", { name: "Specialist passes" }))
+    await userEvent.click(screen.getByRole("option", { name: "Grouped (3 passes)" }))
+    await userEvent.click(screen.getByRole("combobox", { name: "Specialist scope" }))
+    await userEvent.click(screen.getByRole("option", { name: "Relevant parts only" }))
+    await selectConnectionOnLlmTab()
+    await userEvent.type(await screen.findByLabelText("Deep review specialist model"), "anthropic/claude-haiku-5-5")
+    await userEvent.click(screen.getByRole("button", { name: "Save global config" }))
+
+    await waitFor(() =>
+      expect(body).toMatchObject({
+        settings: {
+          llm: { specialistModel: "anthropic/claude-haiku-5-5" },
+          review: { deep: { passes: "grouped", scope: "relevant" } },
+        },
+      }),
+    )
   })
 
   it("turns on coding-agent instruction files with a character cap on the Guidance tab", async () => {

@@ -2,6 +2,7 @@ import type { Config } from "../config/schema.ts";
 import { fingerprint } from "../core/fingerprint.ts";
 import type { Finding } from "../core/models.ts";
 import type { Category } from "../core/severity.ts";
+import { passKey, type PassKey } from "../llm/lenses.ts";
 import { compareFindings, mergeDuplicate } from "./validator.ts";
 
 // How much two titles must share (Jaccard over their words) before reports on
@@ -65,8 +66,16 @@ function sameProblem(a: Finding, b: Finding): boolean {
 // keyed by the kept report's fingerprint.
 export type Contributors = Map<string, Set<string | undefined>>;
 
-export function disjoint(a: ReadonlySet<string | undefined>, b: ReadonlySet<string | undefined>): boolean {
-  for (const pass of a) if (b.has(pass)) return false;
+// Whether no pass is behind both sets. `key` says which pass a reviewer ran
+// in (llm/lenses.ts passKey): the members of a grouped specialist pass are
+// one pass.
+export function disjoint(
+  a: ReadonlySet<string | undefined>,
+  b: ReadonlySet<string | undefined>,
+  key: PassKey = (reviewer) => reviewer,
+): boolean {
+  const keys = new Set([...b].map(key));
+  for (const pass of a) if (keys.has(key(pass))) return false;
   return true;
 }
 
@@ -192,8 +201,9 @@ function anchorFingerprint(a: string, aPasses: ReadonlySet<string | undefined>, 
 
 // A deep review asks several passes about the same lines, so one problem can
 // come back in different words: the fingerprint (exact title) does not catch
-// that. Only reports from different passes are merged, so this never changes
-// what a review without deep mode reports. The general pass is considered
+// that. Only reports from different passes are merged (the members of a
+// grouped specialist pass are one pass, passKey), so this never changes what
+// a review without deep mode reports. The general pass is considered
 // first and keeps its report on a tie. Returned in compareFindings order, as
 // the cap that follows expects. `contributors` says which passes each kept
 // report stands for, for the model step that merges the rewordings too
@@ -207,13 +217,14 @@ export function mergeAcrossLenses(
   reported?: ReadonlyMap<string, ReadonlySet<string | undefined>>,
 ): LensMerge {
   const own = (finding: Finding): Set<string | undefined> => new Set(reported?.get(finding.fingerprint) ?? [finding.reviewer]);
+  const key = passKey(config);
   const ordered = findings.map((finding) => ({ finding, from: own(finding) }));
   ordered.sort((a, b) => Number(!a.from.has(undefined)) - Number(!b.from.has(undefined)));
   const kept: Finding[] = [];
   const passes: Set<string | undefined>[] = [];
   let merged = 0;
   for (const { finding, from } of ordered) {
-    const index = kept.findIndex((other, i) => disjoint(passes[i]!, from) && sameProblem(other, finding));
+    const index = kept.findIndex((other, i) => disjoint(passes[i]!, from, key) && sameProblem(other, finding));
     if (index === -1) {
       kept.push(finding);
       passes.push(from);

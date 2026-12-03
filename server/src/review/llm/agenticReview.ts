@@ -5,7 +5,7 @@ import type { Chunk } from "../context/chunk.ts";
 import type { AgentFile } from "../context/agentFiles.ts";
 import type { ContextSource } from "../context/gather.ts";
 import { ToolsUnsupportedError, agenticSystemPrompt, type AgenticResponse, type GenerateAgentic } from "./agentic.ts";
-import type { Lens } from "./lenses.ts";
+import { chunkCacheKey, lensModelPurpose, type Lens } from "./lenses.ts";
 import { reviewLensPrompt, reviewSystemPrompt, reviewUserPrompt, type ManifestEntry } from "./prompt.ts";
 import {
   callUsage,
@@ -41,11 +41,13 @@ export async function reviewChunkAgentic(
   focus?: string,
   lens?: Lens,
   agentFiles?: AgentFile[],
+  // As reviewChunk's: whether this review has grouped specialist passes.
+  options: { lensField?: boolean } = {},
 ): Promise<AgenticChunkReview> {
-  const models = modelChain(config.llm, "review");
+  const models = modelChain(config.llm, lensModelPurpose(lens));
   const errors: unknown[] = [];
   const failedAttempts: SpentTokens[] = [];
-  const schema = reviewOutputSchemaFor(config);
+  const schema = reviewOutputSchemaFor(config, options.lensField);
   const system = agenticSystemPrompt(reviewSystemPrompt(config), schema, "code_review");
   for (const model of models) {
     // Each model starts its own budget; the searches stay shared.
@@ -60,6 +62,9 @@ export async function reviewChunkAgentic(
         schema,
         schemaName: "code_review",
         repair: repairReviewOutput,
+        // Every step resends the conversation, so even a lone pass reads its
+        // own prefix back from the cache.
+        cacheKey: chunkCacheKey(changeSet, chunk.index),
         temperature: config.llm.temperature,
         maxOutputTokens: config.llm.maxTokens,
         thinking: config.llm.thinking,

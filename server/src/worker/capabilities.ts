@@ -43,7 +43,10 @@ export async function prepareCapabilities(input: {
   const usage: LlmUsage[] = [];
   const wanted = needs(config);
   if (wanted.thinking || wanted.tools) {
-    const models = [...new Set([...modelChain(config.llm, "review"), ...modelChain(config.llm, "verify")])];
+    // Deep review specialists run on their own model when one is set, with
+    // the review's thinking and context.
+    const specialists = config.review.deep.enabled !== false ? modelChain(config.llm, "specialist") : [];
+    const models = [...new Set([...modelChain(config.llm, "review"), ...modelChain(config.llm, "verify"), ...specialists])];
     const unknown = models.filter((model) => {
       if (stored.known(model)) return false;
       const caps = effectiveCapabilities(model, {

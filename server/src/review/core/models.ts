@@ -477,6 +477,9 @@ export const reviewResultSchema = z.object({
   // non-empty with `ran: false` when risk fits only the general-lens plan.
   // Absent when deep review was simply on or off, and on older results.
   deepAuto: z.object({ ran: z.boolean(), matched: z.array(riskyAreaSchema) }).optional(),
+  // Specialists left out of a chunk by review.deep.scope "relevant", because
+  // the chunk cannot hold their kind of defect. Absent when none were.
+  skippedPasses: z.array(z.object({ chunk: z.number().int(), lens: z.string() })).optional(),
   // Set when only the files changed since an earlier completed review were
   // reviewed (worker/incremental.ts). `files` are the paths reviewed again;
   // `carried` counts the findings kept from that review for the other files.

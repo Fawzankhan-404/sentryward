@@ -17,6 +17,8 @@ import {
   spentTokens,
   thinkingMode,
   thinkingSettings,
+  withCacheKey,
+  CACHE_KEY_PARAMS,
   thinkingUnavailable,
   userMessage,
   type ApiKeys,
@@ -93,8 +95,9 @@ export function createGenerateAgentic(
       }),
     } satisfies ToolSet;
 
+    let cacheKey = request.cacheKey;
     const run = (mode: ThinkingMode) => {
-      const settings = thinkingSettings(provider, request.thinking, mode, request);
+      const settings = withCacheKey(provider, thinkingSettings(provider, request.thinking, mode, request), cacheKey);
       return completeCall(native, {
         model: resolved.model,
         // Every step re-sends the conversation, so the fixed head of it (the
@@ -137,7 +140,16 @@ export function createGenerateAgentic(
         break;
       } catch (err) {
         if (request.abortSignal?.aborted) throw err;
-        // Thinking first: Anthropic's refusal of thinking beside a forced tool
+        // The cache key only saves money: a gateway that refuses it gets the
+        // pass again without it. Checked before thinking, as createGenerate
+        // does, so a refusal that also names a thinking option (or a body that
+        // echoes the request) does not record the model as unable to think.
+        if (cacheKey && provider === "openai" && rejectsParams(err, CACHE_KEY_PARAMS)) {
+          failedAttempts.push(spent(undefined));
+          cacheKey = undefined;
+          continue;
+        }
+        // Thinking next: Anthropic's refusal of thinking beside a forced tool
         // names tool_choice too, and is cured by dropping the thinking.
         if (mode === "options" && rejectsParams(err, THINKING_PARAMS)) {
           failedAttempts.push(spent(undefined));

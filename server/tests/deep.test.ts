@@ -7,8 +7,20 @@ import { planChunks } from "../src/review/context/chunk.ts";
 import type { ContextSource } from "../src/review/context/gather.ts";
 import type { Finding, RiskyArea } from "../src/review/core/models.ts";
 import type { AgenticRequest, AgenticResponse, GenerateAgentic } from "../src/review/llm/agentic.ts";
-import { SPECIALIST_INSTRUCTIONS, deepDecision, lensesFor } from "../src/review/llm/lenses.ts";
+import {
+  SPECIALIST_GROUPS,
+  SPECIALIST_INSTRUCTIONS,
+  chunkCacheKey,
+  deepDecision,
+  lensesFor,
+  passKey,
+  scopedSpecialistPass,
+  specialistApplies,
+  specialistLenses,
+} from "../src/review/llm/lenses.ts";
 import { reviewLensPrompt, reviewSystemPrompt } from "../src/review/llm/prompt.ts";
+import { repairReviewOutput, reviewOutputSchemaFor } from "../src/review/llm/schemas.ts";
+import { formatInstruction, parseLenient } from "../src/review/llm/format.ts";
 import type { Generate, GenerateRequest } from "../src/review/llm/providers.ts";
 import { ModelCallError } from "../src/review/llm/providers.ts";
 import { USER_PROMPT_ALLOWANCE, runReview } from "../src/review/pipeline.ts";
@@ -58,6 +70,8 @@ describe("deep review config", () => {
       enabled: false,
       autoOn: ["auth", "database", "api"],
       specialists: ["naming", "invariants", "boundaries", "contracts", "tests", "leaks", "consistency"],
+      passes: "separate",
+      scope: "all",
     });
     expect(lensesFor(config()).map((lens) => lens.id)).toEqual(["general"]);
   });
@@ -67,7 +81,13 @@ describe("deep review config", () => {
       repoSettings: { review: { deep: { specialists: ["tests"] } } },
       trigger: { review: { deep: { enabled: true } } },
     });
-    expect(resolved.config.review.deep).toEqual({ enabled: true, autoOn: ["auth", "database", "api"], specialists: ["tests"] });
+    expect(resolved.config.review.deep).toEqual({
+      enabled: true,
+      autoOn: ["auth", "database", "api"],
+      specialists: ["tests"],
+      passes: "separate",
+      scope: "all",
+    });
     expect(resolved.sources["review.deep.enabled"]).toBe("trigger");
     expect(resolved.sources["review.deep.specialists"]).toBe("repoSettings");
     expect(lensesFor(resolved.config).map((lens) => lens.id)).toEqual(["general", "tests"]);
@@ -631,6 +651,28 @@ describe("mergeAcrossLenses", () => {
     expect(apart.merged).toBe(0);
   });
 
+  it("treats the members of a grouped pass as one pass, and separate specialists as their own", () => {
+    const twins = [
+      finding({ reviewer: "naming", fingerprint: "1" }),
+      finding({ reviewer: "leaks", title: "b overflows for very large a", fingerprint: "2" }),
+    ];
+    // naming and leaks share a call when grouped (the default): two reports.
+    const groupedConfig = config({ review: { deep: { passes: "grouped" } } });
+    const grouped = mergeAcrossLenses(twins, groupedConfig);
+    expect(grouped.merged).toBe(0);
+    expect(grouped.findings).toHaveLength(2);
+    expect(candidateGroups(twins, (f) => new Set([f.reviewer]), passKey(groupedConfig))).toEqual([]);
+
+    // The default.
+    const separate = config();
+    expect(mergeAcrossLenses(twins, separate).merged).toBe(1);
+    expect(candidateGroups(twins, (f) => new Set([f.reviewer]), passKey(separate))).toHaveLength(1);
+
+    // Different groups, or a group and the general pass, still merge.
+    expect(mergeAcrossLenses([twins[0]!, finding({ reviewer: "tests", title: "b overflows for very large a", fingerprint: "3" })], config()).merged).toBe(1);
+    expect(mergeAcrossLenses([finding({ fingerprint: "g" }), twins[1]!], config()).merged).toBe(1);
+  });
+
   it("merges matching titles in one category, but not across categories or different titles on the same lines", () => {
     const same = mergeAcrossLenses([finding({ fingerprint: "g" }), finding({ reviewer: "tests", title: "b overflows for very large a", fingerprint: "s" })], config());
     expect(same.merged).toBe(1);
@@ -726,5 +768,276 @@ describe("mergeAcrossLenses", () => {
       finding({ reviewer: "tests", severity: "minor", title: "b overflows for very large a", suggestion: "const b = BigInt(a);", fingerprint: "s" }),
     ], config());
     expect(result.findings.map((f) => [f.fingerprint, f.suggestion])).toEqual([["g", "const b = BigInt(a);"]]);
+  });
+});
+
+describe("grouped specialist passes", () => {
+  const all = [...SPECIALISTS];
+  const grouped = (specialists: Config["review"]["deep"]["specialists"], override: ConfigOverride = {}) =>
+    config({ ...override, review: { ...override.review, deep: { enabled: true, specialists, passes: "grouped", ...override.review?.deep } } });
+
+  it("puts every specialist in exactly one group", () => {
+    expect(SPECIALIST_GROUPS.flat().sort()).toEqual([...SPECIALISTS].sort());
+  });
+
+  it("runs three shared passes for every specialist, and one each when separate", () => {
+    expect(specialistLenses(grouped(all)).map((lens) => lens.id)).toEqual([
+      "naming+leaks",
+      "invariants+boundaries",
+      "contracts+consistency+tests",
+    ]);
+    expect(specialistLenses(grouped(all, { review: { deep: { passes: "separate" } } })).map((lens) => lens.id)).toEqual(all);
+  });
+
+  it("keeps only the selected members, and a group of one is a plain specialist pass", () => {
+    const lenses = specialistLenses(grouped(["naming", "invariants", "boundaries"]));
+    expect(lenses.map((lens) => [lens.id, lens.members])).toEqual([
+      ["naming", undefined],
+      ["invariants+boundaries", ["invariants", "boundaries"]],
+    ]);
+    expect(lenses[0]!.instructions).toBe(SPECIALIST_INSTRUCTIONS.naming);
+  });
+
+  it("asks a group for each member's own instructions and a lens on every finding", () => {
+    const [group] = specialistLenses(grouped(["contracts", "tests"]));
+    const prompt = reviewLensPrompt(grouped(["contracts", "tests"]), group);
+    expect(prompt).toContain(`[contracts]\n${SPECIALIST_INSTRUCTIONS.contracts}`);
+    expect(prompt).toContain(`[tests]\n${SPECIALIST_INSTRUCTIONS.tests}`);
+    expect(prompt).toContain("Set lens on each finding");
+    const schema = reviewOutputSchemaFor(grouped(["contracts", "tests"]), true);
+    expect(schema.safeParse({ findings: [{ ...modelFinding(), lens: "tests" }] }).success).toBe(true);
+    expect(schema.safeParse({ findings: [{ ...modelFinding(), lens: null }] }).success).toBe(true);
+    expect(schema.safeParse({ findings: [{ ...modelFinding(), lens: "vibes" }] }).success).toBe(false);
+  });
+
+  it("keeps a review without grouped passes on the plain schema", () => {
+    for (const checkClaims of [true, false]) {
+      const settings = config({ review: { checkClaims } });
+      expect(formatInstruction(reviewOutputSchemaFor(settings), "code_review")).not.toContain('"lens"');
+      expect(formatInstruction(reviewOutputSchemaFor(settings, true), "code_review")).toContain('"lens"');
+    }
+  });
+
+  it("repairs a lens to a specialist or null, a missing one included", () => {
+    const repaired = repairReviewOutput({
+      findings: [modelFinding(), { ...modelFinding(), lens: "vibes" }, { ...modelFinding(), lens: "tests" }],
+    }) as { findings: { lens?: string | null }[] };
+    expect(repaired.findings.map((entry) => entry.lens)).toEqual([null, null, "tests"]);
+  });
+
+  // A reply that only states the format (behind a gateway, or with Anthropic
+  // thinking) is parsed leniently; one finding without the key must not fail it.
+  it("parses a reply that leaves the lens out, and keeps the plain schema free of it", () => {
+    for (const checkClaims of [true, false]) {
+      const settings = config({ review: { checkClaims } });
+      const reply = JSON.stringify({ findings: [modelFinding()] });
+      const withLens = parseLenient(reply, reviewOutputSchemaFor(settings, true), repairReviewOutput);
+      expect(withLens.findings).toHaveLength(1);
+      expect(withLens.findings[0]!.lens).toBeNull();
+      const plain = parseLenient(reply, reviewOutputSchemaFor(settings), repairReviewOutput);
+      expect(plain.findings).toHaveLength(1);
+      expect(plain.findings[0]).not.toHaveProperty("lens");
+    }
+  });
+
+  it("keeps a general pass that leaves the lens out, and the specialist findings over its chunk", async () => {
+    const answers = (request: GenerateRequest<unknown>) =>
+      request.promptSuffix?.includes("[tests]")
+        ? { findings: [{ ...modelFinding({ title: "The new branch has no test", category: "testing", severity: "minor" }), lens: "tests" }] }
+        : { findings: [modelFinding({ title: "Null dereference on an empty list" })] };
+    // Parses like createGenerate's lenient path, so the schema and repair run.
+    const generate = (async (request: GenerateRequest<unknown>) => {
+      if (request.schemaName !== "code_review") return { object: { groups: [] }, model: request.model, inputTokens: 1, outputTokens: 1, latencyMs: 1 };
+      const object = parseLenient(JSON.stringify(answers(request)), request.schema, request.repair);
+      return { object, model: request.model, inputTokens: 100, outputTokens: 20, latencyMs: 5 };
+    }) as Generate;
+
+    const result = await runReview({ changeSet: makeChangeSet(), config: grouped(["contracts", "tests"]) }, { generate });
+
+    expect(result.status).toBe("completed");
+    expect(result.findings.map((f) => [f.title, f.reviewer]).sort()).toEqual([
+      ["Null dereference on an empty list", undefined],
+      ["The new branch has no test", "tests"],
+    ]);
+  });
+
+  it("files a finding naming no member, or another specialist, under the pass's first member", async () => {
+    const { generate } = fakeModel({
+      code_review: (request: GenerateRequest<unknown>) =>
+        request.promptSuffix?.includes("[tests]")
+          ? {
+              findings: [
+                { ...modelFinding({ title: "Response field renamed" }), lens: "naming" },
+                { ...modelFinding({ title: "Old callers still read the field" }), lens: null },
+              ],
+            }
+          : { findings: [] },
+      finding_duplicates: { groups: [] },
+    });
+    const result = await runReview({ changeSet: makeChangeSet(), config: grouped(["contracts", "tests"]) }, { generate });
+    expect(result.findings.map((f) => f.reviewer)).toEqual(["contracts", "contracts"]);
+  });
+
+  it("sends every pass of a grouped review the same system prompt and schema, so they share the cached prefix", async () => {
+    const { generate, requests } = fakeModel({ code_review: { findings: [] } });
+    await runReview({ changeSet: makeChangeSet(), config: grouped(all) }, { generate });
+    expect(requests).toHaveLength(4);
+    expect(requests.some((request) => request.promptSuffix?.includes("[leaks]"))).toBe(true);
+    // What createGenerate puts in the system message ahead of the diff.
+    const heads = requests.map((request) => `${request.system}\n\n${formatInstruction(request.schema, request.schemaName)}`);
+    expect(new Set(heads).size).toBe(1);
+    expect(heads[0]).toContain('"lens"');
+    expect(new Set(requests.map((request) => request.prompt)).size).toBe(1);
+    expect(requests.every((request) => request.cachePrefix)).toBe(true);
+  });
+
+  it("sends every agentic pass of a grouped review the same system prompt", async () => {
+    const systems: string[] = [];
+    const generateAgentic: GenerateAgentic = async <T>(request: AgenticRequest<T>): Promise<AgenticResponse<T>> => {
+      systems.push(request.system);
+      return { object: { findings: [] } as T, model: request.model, inputTokens: 100, outputTokens: 20, latencyMs: 5, steps: 1, toolCalls: {} };
+    };
+    const context: ContextSource = { readFile: async () => null, searchCode: async () => [] };
+    await runReview(
+      { changeSet: makeChangeSet(), config: grouped(all, { review: { context: "agentic" } }) },
+      { generate: fakeModel({}).generate, generateAgentic, context },
+    );
+    expect(systems).toHaveLength(4);
+    expect(new Set(systems).size).toBe(1);
+    expect(systems[0]).toContain('"lens"');
+  });
+
+  it("tags each grouped finding with the member that found it, and the pass's usage with the group", async () => {
+    const { generate, requests } = fakeModel({
+      code_review: (request: GenerateRequest<unknown>) =>
+        request.promptSuffix?.includes("[tests]")
+          ? { findings: [{ ...modelFinding({ title: "The new branch has no test", category: "testing", severity: "minor" }), lens: "tests" }] }
+          : { findings: [] },
+      finding_duplicates: { groups: [] },
+    });
+
+    const result = await runReview({ changeSet: makeChangeSet(), config: grouped(["contracts", "tests"]) }, { generate });
+
+    expect(requests.filter((request) => request.schemaName === "code_review")).toHaveLength(2);
+    expect(result.findings.map((f) => [f.title, f.reviewer])).toEqual([["The new branch has no test", "tests"]]);
+    expect(result.findings[0]).not.toHaveProperty("lens");
+    expect(result.usage.filter((call) => call.purpose === "review").map((call) => call.lens)).toEqual([
+      undefined,
+      "contracts+tests",
+    ]);
+  });
+
+  it("sends one OpenAI cache key for every pass over a chunk, hashed", async () => {
+    const { generate, requests } = fakeModel({ code_review: { findings: [] } });
+    await runReview({ changeSet: makeChangeSet(), config: grouped(all) }, { generate });
+    const keys = new Set(requests.map((request) => request.cacheKey));
+    expect(keys).toEqual(new Set([chunkCacheKey(makeChangeSet(), 1)]));
+    expect([...keys][0]).toMatch(/^sw-[0-9a-f]{32}$/);
+    expect([...keys][0]).not.toContain("acme");
+  });
+});
+
+describe("specialist scope", () => {
+  it("rules out only chunks that cannot hold the defect", () => {
+    const docs = ["README.md", "docs/setup.md"];
+    const tests = ["src/app.test.ts"];
+    const code = ["src/app.ts"];
+    for (const id of SPECIALISTS) {
+      expect(specialistApplies(id, code, 2)).toBe(true);
+      // A secret can be committed in any file, so leaks reads docs too.
+      expect(specialistApplies(id, docs, 1)).toBe(id === "leaks");
+    }
+    expect(specialistApplies("consistency", docs, 2)).toBe(true);
+    expect(specialistApplies("tests", tests, 1)).toBe(true);
+    expect(specialistApplies("naming", tests, 1)).toBe(true);
+    expect(specialistApplies("leaks", tests, 1)).toBe(true);
+    expect(specialistApplies("invariants", tests, 1)).toBe(false);
+    expect(specialistApplies("contracts", tests, 1)).toBe(false);
+  });
+
+  it("keeps contracts, leaks and naming on configuration", () => {
+    const configuration = ["config/app.yml"];
+    for (const id of ["contracts", "leaks", "naming"] as const) {
+      expect(specialistApplies(id, configuration, 1)).toBe(true);
+    }
+    for (const id of ["tests", "invariants", "boundaries", "consistency"] as const) {
+      expect(specialistApplies(id, configuration, 1)).toBe(false);
+    }
+    // A JSON file under docs/ is docs, not configuration.
+    expect(specialistApplies("contracts", ["docs/example.json"], 1)).toBe(false);
+  });
+
+  it("narrows a group to its applying members", () => {
+    const [, , crossFile] = specialistLenses(config({ review: { deep: { enabled: true, passes: "grouped" } } }));
+    expect(scopedSpecialistPass(crossFile!, ["src/app.ts"], 2)).toBe(crossFile);
+    expect(scopedSpecialistPass(crossFile!, ["src/app.test.ts"], 1)?.id).toBe("tests");
+    expect(scopedSpecialistPass(crossFile!, ["README.md"], 1)).toBeUndefined();
+    const [namingLeaks] = specialistLenses(config({ review: { deep: { enabled: true, passes: "grouped" } } }));
+    expect(scopedSpecialistPass(namingLeaks!, ["README.md"], 1)?.id).toBe("leaks");
+    expect(scopedSpecialistPass(namingLeaks!, ["config/app.yml"], 1)).toBe(namingLeaks);
+  });
+
+  const docsChange = () =>
+    makeChangeSet([{ path: "README.md", changeType: "modified", patch: "@@ -1,1 +1,2 @@\n # App\n+Run it with npm start.\n" }]);
+
+  it("skips specialists on a docs-only change and lists them, when relevant", async () => {
+    const { generate, requests } = fakeModel({ code_review: { findings: [] } });
+    const result = await runReview(
+      { changeSet: docsChange(), config: config({ review: { deep: { enabled: true, scope: "relevant" } } }) },
+      { generate },
+    );
+    // Only leaks reads docs, as a plain pass once its group is narrowed.
+    expect(requests.map(specialistOf)).toEqual([undefined, "leaks"]);
+    expect(requests.map((request) => request.promptSuffix?.includes("Set lens on each finding") ?? false)).toEqual([false, false]);
+    expect(result.skippedPasses?.map((skip) => skip.lens).sort()).toEqual(SPECIALISTS.filter((id) => id !== "leaks").sort());
+  });
+
+  it("runs every specialist everywhere by default", async () => {
+    const { generate, requests } = fakeModel({ code_review: { findings: [] } });
+    const result = await runReview(
+      { changeSet: docsChange(), config: config({ review: { deep: { enabled: true, passes: "grouped" } } }) },
+      { generate },
+    );
+    expect(requests).toHaveLength(4);
+    expect(result.skippedPasses).toBeUndefined();
+  });
+});
+
+describe("specialist model", () => {
+  it("runs specialists on their own model, warmed by one pass before the rest", async () => {
+    const events: string[] = [];
+    const generate = (async (request: GenerateRequest<unknown>) => {
+      const lens = request.promptSuffix?.includes("Deep review pass") ? "specialist" : "general";
+      events.push(`start ${lens} ${request.model}`);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      events.push(`end ${lens}`);
+      return { object: { findings: [] }, model: request.model, inputTokens: 100, outputTokens: 20, latencyMs: 5 };
+    }) as Generate;
+    const requests: GenerateRequest<unknown>[] = [];
+    const recording = (async (request: GenerateRequest<unknown>) => {
+      requests.push(request);
+      return generate(request);
+    }) as Generate;
+
+    await runReview(
+      {
+        changeSet: makeChangeSet(),
+        config: config({
+          llm: { model: "anthropic/claude-sonnet-5-5", specialistModel: "anthropic/claude-haiku-5-5" },
+          review: { deep: { enabled: true, passes: "grouped" } },
+        }),
+      },
+      { generate: recording, concurrency: 3 },
+    );
+
+    expect(events.slice(0, 4)).toEqual([
+      "start general anthropic/claude-sonnet-5-5",
+      "end general",
+      "start specialist anthropic/claude-haiku-5-5",
+      "end specialist",
+    ]);
+    expect(events.filter((event) => event.startsWith("start specialist")).every((event) => event.endsWith("haiku-5-5"))).toBe(true);
+    // The general pass is alone on its model, so its prefix is not marked.
+    expect(requests.map((request) => request.cachePrefix)).toEqual([false, true, true, true]);
   });
 });

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Finding, LlmUsage } from "../src/review/core/models.ts";
 import { DEFAULT_CONFIG } from "../src/review/config/schema.ts";
 import { loadCorpus, type EvalCase, type Expected, type Trap } from "../evals/corpus.ts";
-import { caseConfig, evaluate, evaluateCase } from "../evals/evaluate.ts";
+import { caseConfig, evaluate, evaluateCase, lensTable, type CaseReport } from "../evals/evaluate.ts";
 import { DEFAULT_MATCH_OPTIONS, scoreCase, summarize } from "../evals/match.ts";
 import { costOf, parsePrice } from "../evals/pricing.ts";
 import { WALKTHROUGH, fakeModel, modelFinding } from "./helpers/model.ts";
@@ -293,5 +293,34 @@ describe("evaluate", () => {
     expect(run.cases[1]?.costUsd).toBeGreaterThan(0);
     // One unknown makes the total unknown rather than a partial sum.
     expect(run.totals.costUsd).toBeNull();
+  });
+});
+
+describe("lensTable", () => {
+  const report = (
+    findings: { reviewer?: string; outcome: string }[],
+    byLens: CaseReport["byLens"],
+  ): CaseReport => ({ score: { findings }, byLens }) as unknown as CaseReport;
+
+  it("sets a grouped pass's cost against its members' findings", () => {
+    const rows = lensTable([
+      report(
+        [
+          { reviewer: "naming", outcome: "match" },
+          { reviewer: "leaks", outcome: "false_positive" },
+          { reviewer: "tests", outcome: "match" },
+          { outcome: "match" },
+        ],
+        { "naming+leaks": { calls: 1, costUsd: 0.5 }, tests: { calls: 1, costUsd: 0.25 } },
+      ),
+    ]);
+
+    expect(rows.get("naming+leaks")).toEqual({ hits: 1, falsePositives: 1, calls: 1, costUsd: 0.5 });
+    // A member with no pass of its own keeps its findings but no cost.
+    expect(rows.get("naming")).toEqual({ hits: 1, falsePositives: 0, calls: null, costUsd: null });
+    // A specialist in a pass of its own is unchanged.
+    expect(rows.get("tests")).toEqual({ hits: 1, falsePositives: 0, calls: 1, costUsd: 0.25 });
+    // The general pass files findings under no reviewer.
+    expect(rows.size).toBe(4);
   });
 });

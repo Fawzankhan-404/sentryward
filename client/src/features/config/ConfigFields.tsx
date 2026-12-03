@@ -421,6 +421,24 @@ const CHOICE_INFO: Record<
       { value: "false", label: "No tools" },
     ],
   },
+  deepPasses: {
+    label: "Specialist passes",
+    description:
+      "Separate, the default, gives each specialist a pass of its own. Grouped runs them in three shared passes per part of the change, each finding naming its specialist. Every pass resends the whole diff and context, so grouped costs far fewer input tokens, but it is not yet measured to find as much as separate passes.",
+    options: [
+      { value: "separate", label: "Separate (one per specialist)" },
+      { value: "grouped", label: "Grouped (3 passes)" },
+    ],
+  },
+  deepScope: {
+    label: "Specialist scope",
+    description:
+      "Relevant skips a specialist on a part of the change that cannot hold its kind of defect, such as the runtime specialists on a docs-only part. Leaks always runs. Skipped passes are listed on the review.",
+    options: [
+      { value: "all", label: "Every part" },
+      { value: "relevant", label: "Relevant parts only" },
+    ],
+  },
   deepReview: {
     label: "Deep review",
     description:
@@ -1610,7 +1628,7 @@ export function ConfigFields(props: {
       The {LLM_PROVIDERS[officialProvider].label} connection can only run {officialProvider}/... models.
     </FieldDescription>
   )
-  type TextKey = "profile" | "model" | "walkthroughModel" | "verifyModel" | "severityFloor" | "blockOn" | "ignorePaths" | "instructions"
+  type TextKey = "profile" | "model" | "walkthroughModel" | "verifyModel" | "specialistModel" | "severityFloor" | "blockOn" | "ignorePaths" | "instructions"
   const setField = (key: TextKey) => (value: string) => props.onChange({ ...form, [key]: value })
   const setFlag = (name: FlagName) => (value: boolean | undefined) => {
     if (DISPLAY_FLAGS.includes(name)) focusPreview(INLINE_FLAGS.has(name) ? "inline" : "summary")
@@ -1707,7 +1725,7 @@ export function ConfigFields(props: {
   // `off` names the setting (and its tab) without which the model is never
   // called; the field is greyed out but keeps its value.
   function purposeModelField(
-    name: "walkthroughModel" | "verifyModel",
+    name: "walkthroughModel" | "verifyModel" | "specialistModel",
     label: string,
     off?: { setting: string; tab: ConfigTab },
   ) {
@@ -2263,6 +2281,8 @@ export function ConfigFields(props: {
                 "Verification model",
                 verifyOn ? undefined : { setting: "Verify findings", tab: "findings" },
               )}
+              {/* Never greyed out: a single review can ask for deep review while it is off. */}
+              {purposeModelField("specialistModel", "Deep review specialist model")}
             </div>
           </FieldSet>
         </Section>
@@ -2392,6 +2412,10 @@ export function ConfigFields(props: {
           description="Specialist passes on top of the general one. Each selected specialist adds one review pass per planned chunk, which may make multiple model calls with Agentic context."
         >
           {choiceField("deepReview")}
+          <div className="grid gap-4 @md/field-group:grid-cols-2">
+            {choiceField("deepPasses")}
+            {choiceField("deepScope")}
+          </div>
           <CategoriesField
             legend="Specialists"
             description="Which specialists a deep review runs. Their findings are reported whatever the categories above."
@@ -2780,7 +2804,7 @@ export function ConfigFields(props: {
     "toolFindingsBlock",
   ]
   const findingsNumbers: NumberName[] = ["maxFindings", "minConfidence", "impactDepth", "maxSteps", "maxToolTokens", "maxSearches"]
-  const findingsChoices: ChoiceName[] = ["verify", "context", "deepReview"]
+  const findingsChoices: ChoiceName[] = ["verify", "context", "deepReview", "deepPasses", "deepScope"]
   const findingsPaths = [
     "review.severityFloor",
     "review.blockOn",

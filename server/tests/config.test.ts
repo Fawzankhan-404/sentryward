@@ -571,6 +571,20 @@ describe("parseRepoFile", () => {
     });
   });
 
+  it("reads the specialist model and how deep review shares and scopes its passes", () => {
+    const file =
+      "llm:\n  specialist_model: anthropic/claude-haiku-5-5\nreview:\n  deep:\n    passes: separate\n    scope: relevant\n";
+    expect(parseRepoFile(".sentryward.yaml", file)).toEqual({
+      override: {
+        llm: { specialistModel: "anthropic/claude-haiku-5-5" },
+        review: { deep: { passes: "separate", scope: "relevant" } },
+      },
+      warnings: [],
+    });
+    expect(resolveConfig({}).config.llm.specialistModel).toBeNull();
+    expect(() => resolveConfig({ trigger: { review: { deep: { passes: "pooled" as never } } } })).toThrow();
+  });
+
   it("reads thinking and agentic context, one agent cap at a time", () => {
     const file = "llm:\n  thinking: medium\n  verify_thinking: low\nreview:\n  context: agentic\n  agent:\n    max_steps: 4\n";
     const { override, warnings } = parseRepoFile(".sentryward.yaml", file);

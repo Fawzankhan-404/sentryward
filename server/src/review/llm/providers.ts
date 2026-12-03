@@ -8,7 +8,7 @@ import type { LlmUsage } from "../core/models.ts";
 import { callPricing, priceFor } from "../core/pricing/pricing.ts";
 import { effectiveCapabilities, type CapabilityLedger, type CapabilityOverride } from "./capabilities.ts";
 import { excerpt, formatInstruction, parseLenient } from "./format.ts";
-import { thinkingBudget, thinkingProviderOptions, type ThinkingLevel } from "./thinking.ts";
+import { thinkingBudget, thinkingProviderOptions, type ProviderOptions, type ThinkingLevel } from "./thinking.ts";
 
 export const PROVIDERS = ["anthropic", "openai", "google", "ollama"] as const;
 export type ProviderName = (typeof PROVIDERS)[number];
@@ -95,6 +95,9 @@ export const THINKING_PARAMS = /thinking|reasoning|budget|effort|temperature/i;
 export const TOOLS_UNSUPPORTED =
   /\b(tools?|tool_choice|function[ _]?call(ing|s)?)\b[^.]*\b(not supported|unsupported|not available|not allowed|unrecognized|unknown)\b|\b(does not|doesn't|do not|cannot) support\b[^.]*\b(tools?|function[ _]?call(ing|s)?)\b|\b(unrecognized|unknown|unsupported|extra)\b[^.]*\b(tools|tool_choice)\b/i;
 
+// A 400 about the prompt cache key, from a gateway that does not take it.
+export const CACHE_KEY_PARAMS = /prompt_cache_key|promptCacheKey/i;
+
 export function rejectsParams(err: unknown, params: RegExp): boolean {
   if (!APICallError.isInstance(err) || err.statusCode !== 400) return false;
   return params.test(`${err.message} ${err.responseBody ?? ""}`);
@@ -119,6 +122,11 @@ export interface GenerateRequest<T> {
   // read of the same tokens. Only native Anthropic reads the marker, so only
   // there is the suffix sent as a part of its own.
   cachePrefix?: boolean;
+  // Routes calls that share a prefix to the same OpenAI cache. OpenAI caches
+  // prefixes by itself, but spreads requests across machines unless they name
+  // a key, so lenses started together could each miss. Callers hash it: it
+  // leaves for the provider.
+  cacheKey?: string;
   schema: z.ZodType<T>;
   schemaName: string;
   temperature: number;
@@ -282,6 +290,19 @@ export function thinkingSettings(
   };
 }
 
+// Adds the OpenAI prompt cache key to a call's settings, next to any provider
+// options thinking set: both can live under `openai`. Only OpenAI reads the
+// key; Anthropic is marked per message (CACHED), Google caches implicitly.
+export function withCacheKey<S extends object>(
+  provider: ProviderName,
+  settings: S,
+  cacheKey: string | undefined,
+): S & { providerOptions?: ProviderOptions } {
+  if (provider !== "openai" || !cacheKey) return settings;
+  const options = (settings as { providerOptions?: ProviderOptions }).providerOptions ?? {};
+  return { ...settings, providerOptions: { ...options, openai: { ...options.openai, promptCacheKey: cacheKey } } };
+}
+
 // One call, made the way the endpoint needs it (streamed behind a base URL,
 // see createGenerate), reduced to what callers read. Tool calls and steps are
 // for the probe and the agentic loop; createGenerate keeps its own handling of
@@ -360,8 +381,10 @@ export function createGenerate(
       }
     };
 
+    // Sent until a gateway refuses it; then this request goes on without it.
+    let cacheKey = request.cacheKey;
     // `reasoned` is undefined when the reply cannot tell either way.
-    const attempt = async (mode: ThinkingMode, answerTokens = request.maxOutputTokens): Promise<{ object: T; usage: ModelUsage; reasoned?: boolean }> => {
+    const attemptOnce = async (mode: ThinkingMode, answerTokens = request.maxOutputTokens): Promise<{ object: T; usage: ModelUsage; reasoned?: boolean }> => {
       const call = {
         model,
         // The format goes in the prompt even when the provider enforces it, so a
@@ -378,7 +401,11 @@ export function createGenerate(
             provider === "anthropic" && request.cachePrefix ? { prompt: true } : undefined,
           ),
         ],
-        ...thinkingSettings(provider, request.thinking, mode, { ...request, maxOutputTokens: answerTokens }),
+        ...withCacheKey(
+          provider,
+          thinkingSettings(provider, request.thinking, mode, { ...request, maxOutputTokens: answerTokens }),
+          cacheKey,
+        ),
         abortSignal: request.abortSignal,
       };
       if (!native) {
@@ -418,6 +445,19 @@ export function createGenerate(
           };
         }
         throw err;
+      }
+    };
+
+    // The cache key only saves money, so a gateway that rejects it gets the
+    // call again without it rather than failing the pass.
+    const attempt: typeof attemptOnce = async (mode, answerTokens) => {
+      try {
+        return await attemptOnce(mode, answerTokens);
+      } catch (err) {
+        if (!cacheKey || provider !== "openai" || request.abortSignal?.aborted || !rejectsParams(err, CACHE_KEY_PARAMS)) throw err;
+        cacheKey = undefined;
+        failedAttempts.push(spent(undefined));
+        return attemptOnce(mode, answerTokens);
       }
     };
 
@@ -513,13 +553,21 @@ export function isAbort(err: unknown): boolean {
   return err instanceof Error && err.name === "AbortError";
 }
 
-export type ModelPurpose = "review" | "walkthrough" | "verify";
+// "specialist" is a deep review specialist's pass, recorded as "review".
+export type ModelPurpose = "review" | "walkthrough" | "verify" | "specialist";
 
 // The models a call tries, in order: the purpose's own model when one is set,
 // otherwise `model`, then the shared fallbacks.
 export function modelChain(llm: Config["llm"], purpose: ModelPurpose): string[] {
-  const primary =
-    (purpose === "walkthrough" ? llm.walkthroughModel : purpose === "verify" ? llm.verifyModel : null) ?? llm.model;
+  const own =
+    purpose === "walkthrough"
+      ? llm.walkthroughModel
+      : purpose === "verify"
+        ? llm.verifyModel
+        : purpose === "specialist"
+          ? llm.specialistModel
+          : null;
+  const primary = own ?? llm.model;
   return [...new Set([primary, ...llm.fallbackModels])];
 }
 

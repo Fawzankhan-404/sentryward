@@ -15,6 +15,8 @@ export type ThinkingSupportSetting = "auto" | "options" | "model" | "none"
 export type ContextMode = "static" | "agentic"
 // "auto" runs deep review only on changes touching one of review.deep.autoOn.
 export type DeepEnabled = boolean | "auto"
+export type DeepPasses = "grouped" | "separate"
+export type DeepScope = "all" | "relevant"
 // Mirror RISK_KINDS in server/src/review/core/models.ts.
 export type RiskKind = "auth" | "database" | "api"
 export type ApprovalWhen = "pass" | "no_findings"
@@ -72,6 +74,7 @@ export interface ConfigOverride {
     // Per-purpose models; unset or null uses model.
     walkthroughModel?: string | null
     verifyModel?: string | null
+    specialistModel?: string | null
     temperature?: number
     maxTokens?: number
     contextBudget?: number | null
@@ -106,7 +109,7 @@ export interface ConfigOverride {
     toolFindingsBlock?: boolean
     context?: ContextMode
     agent?: { maxSteps?: number; maxToolTokens?: number; maxSearches?: number }
-    deep?: { enabled?: DeepEnabled; autoOn?: RiskKind[]; specialists?: string[] }
+    deep?: { enabled?: DeepEnabled; autoOn?: RiskKind[]; specialists?: string[]; passes?: DeepPasses; scope?: DeepScope }
     agentFiles?: { enabled?: boolean; maxChars?: number }
   }
   output?: {
@@ -174,6 +177,7 @@ export interface EffectiveConfig {
     // null uses model.
     walkthroughModel: string | null
     verifyModel: string | null
+    specialistModel: string | null
     temperature: number
     maxTokens: number
     // null derives the prompt budget from the model's context window.
@@ -208,7 +212,7 @@ export interface EffectiveConfig {
     toolFindingsBlock: boolean
     context: ContextMode
     agent: { maxSteps: number; maxToolTokens: number; maxSearches: number }
-    deep: { enabled: DeepEnabled; autoOn: RiskKind[]; specialists: string[] }
+    deep: { enabled: DeepEnabled; autoOn: RiskKind[]; specialists: string[]; passes: DeepPasses; scope: DeepScope }
     agentFiles: { enabled: boolean; maxChars: number }
   }
   output: {

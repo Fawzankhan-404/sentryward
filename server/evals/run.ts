@@ -2,21 +2,26 @@
 // the case's expectations. Costs money, so it is never part of `npm test`.
 //
 //   npm run eval -- --model anthropic/claude-sonnet-5-5 [--case a,b] [--out file]
-//                   [--thinking off|low|medium|high] [--context static|agentic] [--deep] [--compare]
+//                   [--thinking off|low|medium|high] [--context static|agentic] [--deep] [--deep-passes grouped|separate]
+//                   [--compare]
 //
 // --compare reviews every case twice, once with thinking off and static
 // context and once with the settings given (thinking defaults to medium), and
 // prints recall and cost side by side. With --deep it compares deep review
 // instead: both runs use the thinking and context given, the first without
 // the specialists and the second with them, and each specialist's hits, false
-// positives and cost are listed.
+// positives and cost are listed. With --deep and --deep-passes, --compare
+// keeps deep review on in both runs and compares the other pass mode
+// (baseline) with the one given (candidate), so --deep-passes grouped measures
+// grouping against separate passes; --deep-passes alone, without --compare,
+// sets how a deep run shares its passes.
 //
 // See README "Review quality evals" for the options and how to add a case.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { parseArgs } from "node:util";
-import { CONTEXT_MODES, DEFAULT_CONFIG, THINKING_LEVELS } from "../src/review/config/schema.ts";
+import { CONTEXT_MODES, DEEP_PASS_MODES, DEFAULT_CONFIG, THINKING_LEVELS } from "../src/review/config/schema.ts";
 import { createGenerateAgentic } from "../src/review/llm/agentic.ts";
 import { memoryLedger } from "../src/review/llm/capabilities.ts";
 import type { ThinkingLevel } from "../src/review/llm/thinking.ts";
@@ -28,7 +33,7 @@ import {
   type ProviderBaseUrls,
 } from "../src/review/llm/providers.ts";
 import { loadCorpus } from "./corpus.ts";
-import { evaluate, type CaseReport, type EvalOptions, type EvalRun } from "./evaluate.ts";
+import { evaluate, lensTable, type CaseReport, type EvalOptions, type EvalRun } from "./evaluate.ts";
 import { DEFAULT_MATCH_OPTIONS } from "./match.ts";
 import { parsePrice } from "./pricing.ts";
 
@@ -46,6 +51,7 @@ const { values: args } = parseArgs({
     context: { type: "string" },
     compare: { type: "boolean", default: false },
     deep: { type: "boolean", default: false },
+    "deep-passes": { type: "string" },
   },
 });
 
@@ -99,31 +105,18 @@ function row(report: CaseReport): string {
 
 // What each deep review specialist or custom reviewer (a case's
 // config.reviewers) added: findings that matched an expectation, false
-// positives, and what its calls cost.
+// positives, and what its calls cost (evaluate.ts lensTable; a grouped pass's
+// row adds up its members' findings, "-" marks a row with no calls).
 function printLenses(run: EvalRun) {
-  const lenses = new Map<string, { hits: number; falsePositives: number; calls: number; costUsd: number | null }>();
-  const entry = (lens: string) => {
-    let found = lenses.get(lens);
-    if (!found) lenses.set(lens, (found = { hits: 0, falsePositives: 0, calls: 0, costUsd: 0 }));
-    return found;
-  };
-  for (const report of run.cases) {
-    for (const finding of report.score?.findings ?? []) {
-      if (!finding.reviewer) continue;
-      if (finding.outcome === "match") entry(finding.reviewer).hits += 1;
-      else entry(finding.reviewer).falsePositives += 1;
-    }
-    for (const [lens, spent] of Object.entries(report.byLens)) {
-      const found = entry(lens);
-      found.calls += spent.calls;
-      found.costUsd = found.costUsd === null || spent.costUsd === null ? null : found.costUsd + spent.costUsd;
-    }
-  }
+  const lenses = lensTable(run.cases);
   if (lenses.size === 0) return;
-  console.log(["reviewer".padEnd(16), ..."hits fp calls".split(" ").map((h) => h.padStart(7)), "cost".padStart(10)].join(" "));
+  const width = Math.max(16, ...[...lenses.keys()].map((lens) => lens.length));
+  console.log(["reviewer".padEnd(width), ..."hits fp calls".split(" ").map((h) => h.padStart(7)), "cost".padStart(10)].join(" "));
   for (const [lens, found] of [...lenses].sort(([a], [b]) => a.localeCompare(b))) {
+    const calls = found.calls === null ? "-" : String(found.calls);
+    const cost = found.calls === null ? "-" : usd(found.costUsd);
     console.log(
-      [lens.padEnd(16), ...[found.hits, found.falsePositives, found.calls].map((n) => String(n).padStart(7)), usd(found.costUsd).padStart(10)].join(" "),
+      [lens.padEnd(width), ...[String(found.hits), String(found.falsePositives), calls].map((n) => n.padStart(7)), cost.padStart(10)].join(" "),
     );
   }
   console.log("");
@@ -152,13 +145,19 @@ function printRun(run: EvalRun) {
 
 async function main() {
   const model = args.model!;
+  const thinking = oneOf("thinking", args.thinking, THINKING_LEVELS);
+  const context = oneOf("context", args.context, CONTEXT_MODES);
+  const deepPasses = oneOf("deep-passes", args["deep-passes"], DEEP_PASS_MODES);
+  // Without --deep, --compare compares thinking and context, which would
+  // quietly drop the pass mode the run was asked to measure.
+  if (deepPasses && args.compare && !args.deep) {
+    throw new Error("--deep-passes with --compare needs --deep (it compares grouped against separate deep review)");
+  }
   const baseUrls: ProviderBaseUrls = args["base-url"] ? { [providerOf(model)]: args["base-url"] } : {};
   const missing = missingKeys([model], keys, undefined, baseUrls);
   if (missing.length > 0) {
     throw new Error(`No API key for ${missing.join(", ")}: set it in the environment (the worker container has them).`);
   }
-  const thinking = oneOf("thinking", args.thinking, THINKING_LEVELS);
-  const context = oneOf("context", args.context, CONTEXT_MODES);
   const options: EvalOptions = {
     model,
     concurrency: positiveInt("concurrency", args.concurrency!, 1),
@@ -166,10 +165,21 @@ async function main() {
     ...(args.price ? { price: parsePrice(args.price) } : {}),
   };
   const cases = loadCorpus(args.case?.split(",").map((id) => id.trim()).filter(Boolean));
-  type Setting = { label: string; thinking?: ThinkingLevel; context?: EvalOptions["context"]; deep?: boolean };
+  type Setting = {
+    label: string;
+    thinking?: ThinkingLevel;
+    context?: EvalOptions["context"];
+    deep?: boolean;
+    deepPasses?: EvalOptions["deepPasses"];
+  };
   const given = { ...(thinking ? { thinking } : {}), ...(context ? { context } : {}) };
   const settings: Setting[] =
-    args.compare && args.deep
+    args.compare && args.deep && deepPasses
+      ? [
+          { label: "baseline", ...given, deep: true, deepPasses: deepPasses === "grouped" ? "separate" : "grouped" },
+          { label: "candidate", ...given, deep: true, deepPasses },
+        ]
+      : args.compare && args.deep
       ? [
           { label: "baseline", ...given, deep: false },
           { label: "candidate", ...given, deep: true },
@@ -179,7 +189,7 @@ async function main() {
             { label: "baseline", thinking: "off", context: "static" },
             { label: "candidate", thinking: thinking ?? "medium", context: context ?? "static" },
           ]
-        : [{ label: "run", ...given, ...(args.deep ? { deep: true } : {}) }];
+        : [{ label: "run", ...given, ...(args.deep ? { deep: true } : {}), ...(deepPasses ? { deepPasses } : {}) }];
 
   const startedAt = new Date();
   const runs: (EvalRun & Setting)[] = [];
@@ -188,6 +198,7 @@ async function main() {
       setting.thinking && `thinking ${setting.thinking}`,
       setting.context && `${setting.context} context`,
       setting.deep !== undefined && (setting.deep ? "deep review" : "no deep review"),
+      setting.deepPasses && `${setting.deepPasses} specialist passes`,
     ]
       .filter(Boolean)
       .join(", ");
@@ -206,6 +217,7 @@ async function main() {
         ...(setting.thinking ? { thinking: setting.thinking } : {}),
         ...(setting.context ? { context: setting.context } : {}),
         ...(setting.deep !== undefined ? { deep: setting.deep } : {}),
+        ...(setting.deepPasses ? { deepPasses: setting.deepPasses } : {}),
       },
     );
     printRun(run);
