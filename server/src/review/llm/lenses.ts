@@ -121,11 +121,11 @@ export function specialistLenses(config: Config, runDeep = config.review.deep.en
 }
 
 // Whether a specialist's kind of defect can be in a chunk, for
-// review.deep.scope: relevant. Kept conservative: it only rules out a chunk
-// that cannot hold the defect at all, so a skipped pass loses nothing a run
-// with scope "all" would find there. A file is a test, docs, configuration or
-// code (the split the chunk planner reads by, with its support files split
-// into docs and configuration).
+// review.deep.scope: relevant. It only rules out a chunk whose kind of file
+// the specialist's instructions do not cover, so when in doubt a specialist
+// runs. A file is a test, docs, configuration or code (the split the chunk
+// planner reads by, with its support files split into docs and
+// configuration).
 const DOCS_PATH = /\.(md|mdx|txt|rst)$|(^|\/)docs?\//i;
 
 export function specialistApplies(
@@ -140,14 +140,18 @@ export function specialistApplies(
     // Files that disagree with each other, configuration and docs included.
     case "consistency":
       return reviewedFileCount > 1;
-    // Names, comments and messages; in tests too.
+    // A secret, token or internal host can be committed in any file: a README
+    // example, a test fixture, a config file.
+    case "leaks":
+      return true;
+    // Names, comments and messages; in tests too, and a configuration comment
+    // the change made false.
     case "naming":
+      return code || tests || configuration;
     case "tests":
       return code || tests;
-    // A renamed configuration key is a changed contract, and a secret or an
-    // internal host in configuration a client is served is a leak.
+    // A renamed configuration key is a changed contract.
     case "contracts":
-    case "leaks":
       return code || configuration;
     // Runtime behaviour of shipped code, which tests, docs and configuration
     // do not have.

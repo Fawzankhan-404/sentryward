@@ -1680,12 +1680,13 @@ for one kind of defect only:
   and share the cached prefix. Two findings from one grouped pass are never
   merged as duplicates. `separate` gives each specialist a pass of its own, as
   before.
-- `review.deep.scope: relevant` skips a specialist on a review pass that
-  cannot hold its kind of defect: none run on a pass made only of docs
-  (except `consistency`, which needs two or more reviewed files); a pass made
-  only of configuration files keeps `contracts` and `leaks` (a renamed key, a
-  secret in served config) but skips the rest; and `leaks`, `invariants`,
-  `boundaries` and `contracts` skip a pass of tests only. The review page
+- `review.deep.scope: relevant` skips a specialist on a review pass whose
+  kind of file its instructions do not cover. `leaks` always runs, since a
+  secret can be committed in any file. A pass made only of docs keeps `leaks`
+  (and `consistency`, which needs two or more reviewed files); a pass made
+  only of configuration files keeps `contracts`, `leaks` and `naming` (a
+  renamed key, a committed secret, a comment made false) but skips the rest;
+  and `invariants`, `boundaries` and `contracts` skip a pass of tests only. The review page
   lists the skipped passes. The default, `all`, runs every specialist on every
   pass.
 - `llm.specialist_model` runs the specialists on their own model, e.g. a

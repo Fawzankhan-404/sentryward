@@ -11,10 +11,10 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
 ### Added
 
 - Deep review cost controls. `review.deep.scope: relevant` skips a specialist
-  on a review pass that cannot hold its kind of defect (none on docs only,
-  except `consistency` across two or more files; only `contracts`, `leaks`
-  and `consistency` on configuration only; no `leaks`, `invariants`,
-  `boundaries` or `contracts` on tests only), and the
+  on a review pass that cannot hold its kind of defect (`leaks` always runs;
+  on docs only, just `leaks` and `consistency` across two or more files; on
+  configuration only, `contracts`, `leaks`, `naming` and `consistency`; no
+  `invariants`, `boundaries` or `contracts` on tests only), and the
   review page lists the skipped passes; the default, `all`, keeps every
   specialist on every pass. `llm.specialist_model` runs the specialists on
   their own model while the general pass and verification keep `llm.model`;

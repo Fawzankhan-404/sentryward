@@ -20,7 +20,7 @@ import {
 } from "../src/review/llm/lenses.ts";
 import { reviewLensPrompt, reviewSystemPrompt } from "../src/review/llm/prompt.ts";
 import { repairReviewOutput, reviewOutputSchemaFor } from "../src/review/llm/schemas.ts";
-import { formatInstruction } from "../src/review/llm/format.ts";
+import { formatInstruction, parseLenient } from "../src/review/llm/format.ts";
 import type { Generate, GenerateRequest } from "../src/review/llm/providers.ts";
 import { ModelCallError } from "../src/review/llm/providers.ts";
 import { USER_PROMPT_ALLOWANCE, runReview } from "../src/review/pipeline.ts";
@@ -816,11 +816,47 @@ describe("grouped specialist passes", () => {
     }
   });
 
-  it("repairs a lens to a specialist or null, and adds none to a reply without one", () => {
+  it("repairs a lens to a specialist or null, a missing one included", () => {
     const repaired = repairReviewOutput({
       findings: [modelFinding(), { ...modelFinding(), lens: "vibes" }, { ...modelFinding(), lens: "tests" }],
     }) as { findings: { lens?: string | null }[] };
-    expect(repaired.findings.map((entry) => entry.lens)).toEqual([undefined, null, "tests"]);
+    expect(repaired.findings.map((entry) => entry.lens)).toEqual([null, null, "tests"]);
+  });
+
+  // A reply that only states the format (behind a gateway, or with Anthropic
+  // thinking) is parsed leniently; one finding without the key must not fail it.
+  it("parses a reply that leaves the lens out, and keeps the plain schema free of it", () => {
+    for (const checkClaims of [true, false]) {
+      const settings = config({ review: { checkClaims } });
+      const reply = JSON.stringify({ findings: [modelFinding()] });
+      const withLens = parseLenient(reply, reviewOutputSchemaFor(settings, true), repairReviewOutput);
+      expect(withLens.findings).toHaveLength(1);
+      expect(withLens.findings[0]!.lens).toBeNull();
+      const plain = parseLenient(reply, reviewOutputSchemaFor(settings), repairReviewOutput);
+      expect(plain.findings).toHaveLength(1);
+      expect(plain.findings[0]).not.toHaveProperty("lens");
+    }
+  });
+
+  it("keeps a general pass that leaves the lens out, and the specialist findings over its chunk", async () => {
+    const answers = (request: GenerateRequest<unknown>) =>
+      request.promptSuffix?.includes("[tests]")
+        ? { findings: [{ ...modelFinding({ title: "The new branch has no test", category: "testing", severity: "minor" }), lens: "tests" }] }
+        : { findings: [modelFinding({ title: "Null dereference on an empty list" })] };
+    // Parses like createGenerate's lenient path, so the schema and repair run.
+    const generate = (async (request: GenerateRequest<unknown>) => {
+      if (request.schemaName !== "code_review") return { object: { groups: [] }, model: request.model, inputTokens: 1, outputTokens: 1, latencyMs: 1 };
+      const object = parseLenient(JSON.stringify(answers(request)), request.schema, request.repair);
+      return { object, model: request.model, inputTokens: 100, outputTokens: 20, latencyMs: 5 };
+    }) as Generate;
+
+    const result = await runReview({ changeSet: makeChangeSet(), config: grouped(["contracts", "tests"]) }, { generate });
+
+    expect(result.status).toBe("completed");
+    expect(result.findings.map((f) => [f.title, f.reviewer]).sort()).toEqual([
+      ["Null dereference on an empty list", undefined],
+      ["The new branch has no test", "tests"],
+    ]);
   });
 
   it("files a finding naming no member, or another specialist, under the pass's first member", async () => {
@@ -906,20 +942,23 @@ describe("specialist scope", () => {
     const code = ["src/app.ts"];
     for (const id of SPECIALISTS) {
       expect(specialistApplies(id, code, 2)).toBe(true);
-      expect(specialistApplies(id, docs, 1)).toBe(false);
+      // A secret can be committed in any file, so leaks reads docs too.
+      expect(specialistApplies(id, docs, 1)).toBe(id === "leaks");
     }
     expect(specialistApplies("consistency", docs, 2)).toBe(true);
     expect(specialistApplies("tests", tests, 1)).toBe(true);
     expect(specialistApplies("naming", tests, 1)).toBe(true);
-    expect(specialistApplies("leaks", tests, 1)).toBe(false);
+    expect(specialistApplies("leaks", tests, 1)).toBe(true);
     expect(specialistApplies("invariants", tests, 1)).toBe(false);
+    expect(specialistApplies("contracts", tests, 1)).toBe(false);
   });
 
-  it("keeps contracts and leaks on configuration", () => {
+  it("keeps contracts, leaks and naming on configuration", () => {
     const configuration = ["config/app.yml"];
-    expect(specialistApplies("contracts", configuration, 1)).toBe(true);
-    expect(specialistApplies("leaks", configuration, 1)).toBe(true);
-    for (const id of ["naming", "tests", "invariants", "boundaries", "consistency"] as const) {
+    for (const id of ["contracts", "leaks", "naming"] as const) {
+      expect(specialistApplies(id, configuration, 1)).toBe(true);
+    }
+    for (const id of ["tests", "invariants", "boundaries", "consistency"] as const) {
       expect(specialistApplies(id, configuration, 1)).toBe(false);
     }
     // A JSON file under docs/ is docs, not configuration.
@@ -931,6 +970,9 @@ describe("specialist scope", () => {
     expect(scopedSpecialistPass(crossFile!, ["src/app.ts"], 2)).toBe(crossFile);
     expect(scopedSpecialistPass(crossFile!, ["src/app.test.ts"], 1)?.id).toBe("tests");
     expect(scopedSpecialistPass(crossFile!, ["README.md"], 1)).toBeUndefined();
+    const [namingLeaks] = specialistLenses(config({ review: { deep: { enabled: true } } }));
+    expect(scopedSpecialistPass(namingLeaks!, ["README.md"], 1)?.id).toBe("leaks");
+    expect(scopedSpecialistPass(namingLeaks!, ["config/app.yml"], 1)).toBe(namingLeaks);
   });
 
   const docsChange = () =>
@@ -942,9 +984,10 @@ describe("specialist scope", () => {
       { changeSet: docsChange(), config: config({ review: { deep: { enabled: true, scope: "relevant" } } }) },
       { generate },
     );
-    expect(requests.map(specialistOf)).toEqual([undefined]);
-    expect(requests.map((request) => request.promptSuffix?.includes("Deep review pass") ?? false)).toEqual([false]);
-    expect(result.skippedPasses?.map((skip) => skip.lens).sort()).toEqual([...SPECIALISTS].sort());
+    // Only leaks reads docs, as a plain pass once its group is narrowed.
+    expect(requests.map(specialistOf)).toEqual([undefined, "leaks"]);
+    expect(requests.map((request) => request.promptSuffix?.includes("Set lens on each finding") ?? false)).toEqual([false, false]);
+    expect(result.skippedPasses?.map((skip) => skip.lens).sort()).toEqual(SPECIALISTS.filter((id) => id !== "leaks").sort());
   });
 
   it("runs every specialist everywhere by default", async () => {

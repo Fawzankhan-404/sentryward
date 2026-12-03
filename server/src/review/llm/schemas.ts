@@ -290,6 +290,11 @@ function repairClaim(value: unknown): unknown {
 // One malformed finding must not cost the whole pass. A finding's lens (asked
 // only of a review with grouped passes) is kept when it names a specialist and
 // cleared otherwise; the pipeline files it under one of the pass's members.
+// A missing lens is cleared too: the grouped schema requires the key, and a
+// reply that only states the format (behind a gateway, or with Anthropic
+// thinking) often leaves it out, which would otherwise fail the whole reply.
+// The plain schemas strip the key again, so a review without grouped passes
+// parses as before.
 export function repairReviewOutput(raw: unknown): unknown {
   const findings = record(raw).findings;
   if (!Array.isArray(findings)) return raw;
@@ -298,7 +303,6 @@ export function repairReviewOutput(raw: unknown): unknown {
       const parsed = modelFindingSchema.safeParse(repairFinding(entry));
       if (!parsed.success) return [];
       const lens = record(entry).lens;
-      if (lens === undefined) return [parsed.data];
       return [{ ...parsed.data, lens: typeof lens === "string" && (SPECIALISTS as readonly string[]).includes(lens) ? lens : null }];
     }),
   };

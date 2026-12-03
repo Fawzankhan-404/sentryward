@@ -433,7 +433,7 @@ const CHOICE_INFO: Record<
   deepScope: {
     label: "Specialist scope",
     description:
-      "Relevant skips a specialist on a part of the change that cannot hold its kind of defect, such as a docs-only part. Skipped passes are listed on the review.",
+      "Relevant skips a specialist on a part of the change that cannot hold its kind of defect, such as the runtime specialists on a docs-only part. Leaks always runs. Skipped passes are listed on the review.",
     options: [
       { value: "all", label: "Every part" },
       { value: "relevant", label: "Relevant parts only" },
