@@ -1068,6 +1068,12 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   ping the channel, render a link (bracketed or bare) or change the message's
   formatting. Newlines in these values are collapsed in Slack messages and
   email subjects (#247).
+- The server pins its transitive `tar` (^8.0.2), `cross-spawn` (^7.1.0) and
+  `effect` (^3.22.1) to patched versions through npm overrides, closing the
+  open Dependabot alerts. node-gyp 13.1.0 cannot unpack Node headers with
+  tar 8, so building `re2` from source (only needed when no prebuilt binary
+  matches the platform and Node version) fails until node-gyp releases tar 8
+  support (nodejs/node-gyp#3396).
 
 ## [0.4.0] - 2026-11-07
 
