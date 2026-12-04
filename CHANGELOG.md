@@ -8,6 +8,10 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- The changed-files button on the review detail page now reads "1 file" for a one-file review instead of "1 files" (#332).
+
 ## [0.5.0] - 2026-12-04
 
 Sentryward remains pre-1.0, and this release changes some default behaviour:
