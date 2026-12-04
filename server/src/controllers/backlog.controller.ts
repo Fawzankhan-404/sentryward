@@ -98,11 +98,15 @@ export async function listBacklog(req: Request, res: Response) {
       ...(asNumber ? [{ sourceNumber: Number(asNumber[1]) }, { resolvedNumber: Number(asNumber[1]) }] : []),
     ];
   }
+  const order = SORT_ORDER.get(sort);
+  // zod already limits `sort` to the table's keys; the check keeps a bad key a
+  // 400 rather than a TypeError, and is the guard CodeQL recognizes.
+  if (typeof order !== "function") throw new HttpError(400, "Unknown sort");
   const [items, total] = await prisma.$transaction([
     prisma.backlogItem.findMany({
       where,
       // The id tiebreak keeps rows from shifting between pages when values collide.
-      orderBy: [SORT_ORDER.get(sort)!(dir), { id: "desc" }],
+      orderBy: [order(dir), { id: "desc" }],
       skip: (page - 1) * limit,
       take: limit,
       select: listFields,
