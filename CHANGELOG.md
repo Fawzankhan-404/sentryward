@@ -977,6 +977,16 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   the repository count links to the Repositories tab filtered to that account,
   Details lives in the row menu, and search and filters appear once there are
   more than five connections.
+- The LLM Connections page's Connections tab lists only connected providers,
+  as a sortable table (provider, status, updated) in place of draggable cards,
+  stacked with a sort select on phones. Each row keeps its status reason, its
+  fix (Replace key, Check again, Review policy) and the actions menu, and a
+  row needing attention is tinted. Sorting replaces dragging: with no column
+  sorted, rows keep the saved order. Providers are connected from an "Add
+  connection" sheet (admins only) that picks among those with nothing stored;
+  one the privacy policy blocks is listed but cannot be picked. With nothing
+  connected the tab shows an empty state, and providers whose reviews use the
+  server's key are named above the table.
 - Adding a connection picks Cloud or Self-hosted from two labelled option
   cards that say what each means; where OAuth is offered, the access token
   form sits behind "Use an access token instead".

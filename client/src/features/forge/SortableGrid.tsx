@@ -1,56 +1,7 @@
-import type { ReactNode } from "react"
-import {
-  closestCenter,
-  DndContext,
-  KeyboardSensor,
-  PointerSensor,
-  useSensor,
-  useSensors,
-  type DraggableAttributes,
-  type DraggableSyntheticListeners,
-  type DragEndEvent,
-} from "@dnd-kit/core"
-import { arrayMove, rectSortingStrategy, SortableContext, sortableKeyboardCoordinates } from "@dnd-kit/sortable"
+import type { DraggableAttributes, DraggableSyntheticListeners } from "@dnd-kit/core"
 import { GripVertical } from "lucide-react"
 
-// The card grid of LLM providers. `ids` is the whole
-// saved order, so a drop always reports every id, while `children` may render
-// only the first `shown` of them (the repository grid grows a page at a time).
-export function SortableGrid({
-  ids,
-  shown = ids.length,
-  label,
-  onReorder,
-  children,
-}: {
-  ids: string[]
-  shown?: number
-  label: string
-  onReorder: (ids: string[]) => void
-  children: ReactNode
-}) {
-  const sensors = useSensors(
-    // A few pixels of travel before a drag starts, so clicking the handle stays a click.
-    useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
-    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
-  )
-
-  function onDragEnd({ active, over }: DragEndEvent) {
-    if (!over || active.id === over.id) return
-    onReorder(arrayMove(ids, ids.indexOf(String(active.id)), ids.indexOf(String(over.id))))
-  }
-
-  return (
-    <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
-      <SortableContext items={ids.slice(0, shown)} strategy={rectSortingStrategy}>
-        <ul aria-label={label} className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-          {children}
-        </ul>
-      </SortableContext>
-    </DndContext>
-  )
-}
-
+// A drag handle for @dnd-kit sortable items (the config editor's ordered lists).
 export function DragHandle({
   label,
   handleRef,
