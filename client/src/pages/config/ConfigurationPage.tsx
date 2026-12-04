@@ -155,7 +155,7 @@ export function ConfigurationPage() {
       <div
         role="region"
         aria-label="Scope and profile"
-        className="rounded-xl border bg-muted/30 p-4 compact:p-3 spacious:p-6"
+        className="rounded-xl border bg-card p-4 compact:p-3 spacious:p-6"
       >
         {/* Capped so each select stays a comfortable width on a wide page. The
             scope is built from the same Field parts as Profile so the two line up. */}

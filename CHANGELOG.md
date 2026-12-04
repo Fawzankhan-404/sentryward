@@ -8,9 +8,25 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
 
 ## [Unreleased]
 
+### Changed
+
+- The LLM Config tab is regrouped and trimmed. Primary model (connection,
+  model and fallbacks), Per-purpose models (one row each, with Verification
+  thinking under the Verification model), Model calls (thinking beside max
+  output tokens, context budget beside temperature) and a collapsible
+  Capability overrides that replaces the "Connection capabilities" section
+  and its Advanced button. "Leave empty to ..." hints moved into the info icon
+  beside each label, and the longer field descriptions are now one line.
+- The Scope and profile card on Review settings has a solid background
+  (`bg-card`, like the settings cards below it) instead of a translucent one
+  that let the page's dot pattern show through.
+
 ### Fixed
 
 - The changed-files button on the review detail page now reads "1 file" for a one-file review instead of "1 files" (#332).
+- An empty per-purpose model (PR summary, verification, deep review
+  specialist) said it would use the default model. It now names the model
+  the scope actually runs, unsaved edits included.
 
 ## [0.5.0] - 2026-12-04
 

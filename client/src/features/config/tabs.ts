@@ -6,7 +6,7 @@ export const CONFIG_TABS = [
     value: "llm",
     label: "LLM Config",
     icon: Bot,
-    description: "Which preset and model run the review, and how the model is called.",
+    description: "Which models run the review, and how they are called.",
   },
   {
     value: "findings",

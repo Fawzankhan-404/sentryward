@@ -391,13 +391,12 @@ const CHOICE_INFO: Record<
   },
   thinking: {
     label: "Thinking",
-    description:
-      "Lets review passes reason before answering, at the cost of output tokens. The PR summary never thinks. Models or endpoints without thinking run without it, with a warning.",
+    description: "Reasoning before answering, paid in output tokens. The PR summary never thinks.",
     options: THINKING_OPTIONS,
   },
   verifyThinking: {
     label: "Verification thinking",
-    description: "Thinking for the verification calls.",
+    description: "Thinking for the verification calls only.",
     options: THINKING_OPTIONS,
     nullLabel: "Same as thinking",
   },
@@ -678,15 +677,15 @@ function Topic(props: { title: string; children: ReactNode }) {
 const NUMBER_INFO: Record<NumberName, { label: string; description: string }> = {
   // The server drops temperature and adds the thinking budget to the reply
   // while thinking is on (thinkingSettings in server/src/review/llm/providers.ts).
-  temperature: { label: "Temperature", description: "Lower is more deterministic. Ignored while thinking is on." },
+  temperature: { label: "Temperature", description: "Lower is more deterministic." },
   maxTokens: {
     label: "Max output tokens",
-    description: "Per model call. While thinking is on, the thinking budget is added on top.",
+    description: "Per model call. The thinking budget is added on top.",
   },
   // Matches promptCeiling in server/src/review/context/budget.ts.
   contextBudget: {
     label: "Context budget",
-    description: `Prompt token ceiling per chunk. "${AUTO}" takes the provider's context window less the reply: max output tokens plus the thinking budget.`,
+    description: `Prompt token ceiling per chunk, or "${AUTO}" for the window less the reply.`,
   },
   maxFindings: { label: "Max findings", description: "The most findings a review reports." },
   maxChunks: { label: "Max chunks", description: "Large changes are split into at most this many passes." },
@@ -1312,7 +1311,11 @@ function FallbackModelsField(props: {
 
   return (
     <FieldSet data-disabled={props.disabled} data-invalid={props.error ? true : undefined}>
-      <FieldLegend variant="label">Fallback models</FieldLegend>
+      {/* The legend stays a direct child so it names the fieldset; the hint icon is hidden from the name. */}
+      <FieldLegend variant="label" className="flex items-center gap-2">
+        Fallback models
+        <EmptyHint hint={props.emptyHint} />
+      </FieldLegend>
       {rows.length > 0 && (
         <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
           <SortableContext items={ids} strategy={verticalListSortingStrategy}>
@@ -1347,7 +1350,8 @@ function FallbackModelsField(props: {
         </Button>
       </div>
       <FieldDescription>
-        Tried in order when the model fails, up to {MAX_FALLBACK_MODELS}. Drag to reorder. {props.emptyHint}
+        Tried in order when the model fails, up to {MAX_FALLBACK_MODELS}. Drag to reorder.
+        <span className="sr-only"> {props.emptyHint}</span>
       </FieldDescription>
       {props.effective && <FieldDescription className="text-xs">{props.effective}</FieldDescription>}
       {props.warning}
@@ -1653,11 +1657,6 @@ export function ConfigFields(props: {
     )
   }
 
-  function effectiveLine(path: string, value: unknown) {
-    const line = effective(path, value)
-    return line && <FieldDescription className="text-xs">{line}</FieldDescription>
-  }
-
   // A field the repository file sets cannot be changed from here: the file
   // wins, so an override saved here would do nothing.
   function locked(path: string) {
@@ -1721,34 +1720,50 @@ export function ConfigFields(props: {
     return `Leave empty to use the default${inherited ? ` (${describe(value, undefined)})` : ""}.`
   }
 
-  // A model for one purpose; empty falls through the layers and then to llm.model.
-  // `off` names the setting (and its tab) without which the model is never
-  // called; the field is greyed out but keeps its value.
+  // A model for one purpose, as a row of the per-purpose list: what it does on
+  // the left, the picker on the right. Empty falls through the layers and then
+  // to the model this scope runs (unsaved edits included), so the placeholder
+  // names that model rather than the inherited one. `off` names the setting
+  // (and its tab) without which the model is never called; the field is greyed
+  // out but keeps its value.
   function purposeModelField(
     name: "walkthroughModel" | "verifyModel" | "specialistModel",
     label: string,
+    purpose: string,
     off?: { setting: string; tab: ConfigTab },
   ) {
     const path = `llm.${name}`
-    const shown = (llm: EffectiveConfig["llm"]) => llm[name] ?? `same as model (${llm.model})`
+    const sameAsModel = effectiveModel ? `same as model (${effectiveModel})` : "same as model"
+    const fallback = inherited?.llm[name] ?? null
+    const hint = fallback ? emptyHint(path, fallback) : `Leave empty to use the ${sameAsModel}.`
+    const fieldOff = locked(path) || Boolean(off)
     return (
-      <Field data-disabled={locked(path) || Boolean(off)}>
-        <FieldLabel htmlFor={name}>{label}</FieldLabel>
-        <ModelCombobox
-          id={name}
-          aria-label={label}
-          value={form[name]}
-          onChange={setField(name)}
-          placeholder={inherited ? shown(inherited.llm) : config ? shown(config.llm) : "Same as model"}
-          disabled={locked(path) || Boolean(off)}
-          aria-invalid={errors[name] ? true : undefined}
-          suggestions={modelSuggestions}
-        />
-        <FieldDescription>{emptyHint(path, inherited && shown(inherited.llm))}</FieldDescription>
-        {off && <OffHint setting={off.setting} tab={off.tab} onTabChange={props.onTabChange} />}
-        {config && effectiveLine(path, shown(config.llm))}
-        {!disabled && !runsOn(form[name]) && mismatchHint}
-        {errors[name] && <FieldError>{errors[name]}</FieldError>}
+      <Field orientation="responsive" data-disabled={fieldOff} data-invalid={errors[name] ? true : undefined}>
+        <FieldContent>
+          <LabelRow effective={config && effective(path, config.llm[name] ?? `same as model (${config.llm.model})`)}>
+            <FieldLabel htmlFor={name}>{label}</FieldLabel>
+            <EmptyHint hint={hint} />
+          </LabelRow>
+          <FieldDescription>
+            {purpose}
+            <span className="sr-only"> {hint}</span>
+          </FieldDescription>
+          {off && <OffHint setting={off.setting} tab={off.tab} onTabChange={props.onTabChange} />}
+          {!disabled && !runsOn(form[name]) && mismatchHint}
+          {errors[name] && <FieldError>{errors[name]}</FieldError>}
+        </FieldContent>
+        <div className="@md/field-group:w-80 @md/field-group:shrink-0">
+          <ModelCombobox
+            id={name}
+            aria-label={label}
+            value={form[name]}
+            onChange={setField(name)}
+            placeholder={fallback ?? sameAsModel.replace(/^s/, "S")}
+            disabled={fieldOff}
+            aria-invalid={errors[name] ? true : undefined}
+            suggestions={modelSuggestions}
+          />
+        </div>
       </Field>
     )
   }
@@ -2189,8 +2204,8 @@ export function ConfigFields(props: {
     llm: (
       <>
         <Section
-          title="Connection and models"
-          description="Which saved connection runs the review, the model it runs, the ones tried when it fails, and optional models for the PR summary and verification."
+          title="Primary model"
+          description="The connection and model that run the review, and what is tried when it fails."
         >
           <div className="grid gap-4 @md/field-group:grid-cols-2">
             <div className="flex flex-col gap-2">
@@ -2207,7 +2222,7 @@ export function ConfigFields(props: {
                 }
                 description={
                   <>
-                    Uses the latest key and API host configured in{" "}
+                    Managed in{" "}
                     <Link className="underline underline-offset-4" to="/llm-connections">LLM Connections</Link>.
                   </>
                 }
@@ -2237,8 +2252,11 @@ export function ConfigFields(props: {
               )}
             </div>
             {/* Price, detected capabilities and the test live in the "What will run" panel. */}
-            <Field data-disabled={locked("llm.model")}>
-              <FieldLabel htmlFor="model">Model</FieldLabel>
+            <Field data-disabled={locked("llm.model")} data-invalid={errors.model ? true : undefined}>
+              <LabelRow effective={config && effective("llm.model", config.llm.model)}>
+                <FieldLabel htmlFor="model">Model</FieldLabel>
+                <EmptyHint hint={emptyHint("llm.model", inherited?.llm.model)} />
+              </LabelRow>
               <ModelCombobox
                 id="model"
                 value={form.model}
@@ -2249,10 +2267,9 @@ export function ConfigFields(props: {
                 suggestions={modelSuggestions}
               />
               <FieldDescription>
-                The model that reviews the change, as provider/model.{" "}
-                {emptyHint("llm.model", inherited?.llm.model)}
+                As provider/model.
+                <span className="sr-only"> {emptyHint("llm.model", inherited?.llm.model)}</span>
               </FieldDescription>
-              {config && effectiveLine("llm.model", config.llm.model)}
               {!disabled && !runsOn(form.model) && mismatchHint}
               {errors.model && <FieldError>{errors.model}</FieldError>}
             </Field>
@@ -2267,24 +2284,39 @@ export function ConfigFields(props: {
             suggestions={modelSuggestions}
             warning={!disabled && !form.fallbackModels.every(runsOn) ? mismatchHint : undefined}
           />
-          {/* Always visible: collapsing them could hide an override. */}
-          <FieldSet>
-            <FieldLegend variant="label">Per-purpose models</FieldLegend>
-            <div className="grid gap-4 @md/field-group:grid-cols-2">
-              {purposeModelField(
-                "walkthroughModel",
-                "PR summary model",
-                walkthroughKnownOff ? { setting: "PR summary", tab: "display" } : undefined,
-              )}
-              {purposeModelField(
-                "verifyModel",
-                "Verification model",
-                verifyOn ? undefined : { setting: "Verify findings", tab: "findings" },
-              )}
-              {/* Never greyed out: a single review can ask for deep review while it is off. */}
-              {purposeModelField("specialistModel", "Deep review specialist model")}
-            </div>
-          </FieldSet>
+        </Section>
+        <FieldSeparator />
+        {/* Always visible: collapsing them could hide an override. */}
+        <Section
+          title="Per-purpose models"
+          description="Optional models for one kind of call. Empty runs it on the primary model."
+        >
+          <ToggleList>
+            {purposeModelField(
+              "walkthroughModel",
+              "PR summary model",
+              "Writes the PR summary.",
+              walkthroughKnownOff ? { setting: "PR summary", tab: "display" } : undefined,
+            )}
+            {purposeModelField(
+              "verifyModel",
+              "Verification model",
+              "Re-checks findings before they are reported.",
+              verifyOn ? undefined : { setting: "Verify findings", tab: "findings" },
+            )}
+            {/* Thinking for these calls belongs with the model that makes them. */}
+            <Nested>
+              <div className="grid gap-4 @md/field-group:grid-cols-2">
+                {choiceField(
+                  "verifyThinking",
+                  !verifyOn,
+                  <OffHint setting="Verify findings" tab="findings" onTabChange={props.onTabChange} />,
+                )}
+              </div>
+            </Nested>
+            {/* Never greyed out: a single review can ask for deep review while it is off. */}
+            {purposeModelField("specialistModel", "Deep review specialist model", "Runs the deep review specialist passes.")}
+          </ToggleList>
         </Section>
         <FieldSeparator />
         <Section title="Model calls" description="How each request to the model is made.">
@@ -2292,6 +2324,7 @@ export function ConfigFields(props: {
           <div className="grid gap-4 @md/field-group:grid-cols-2">
             {choiceField("thinking")}
             {numberField("maxTokens")}
+            {numberField("contextBudget", budgetHint)}
             {numberField(
               "temperature",
               temperatureOff && (
@@ -2299,35 +2332,34 @@ export function ConfigFields(props: {
               ),
               temperatureOff,
             )}
-            {numberField("contextBudget", budgetHint)}
-            {choiceField(
-              "verifyThinking",
-              !verifyOn,
-              <OffHint setting="Verify findings" tab="findings" onTabChange={props.onTabChange} />,
-            )}
           </div>
         </Section>
         <FieldSeparator />
-        <Section
-          title="Connection capabilities"
-          description="Detected per model by a probe when a model is tested or first used, and corrected by reviews (shown under What will run). Set these only when detection is wrong."
-        >
-          {/* Kept open while an override is set, so it is never hidden. */}
-          <Collapsible open={advancedOpen || capabilityOverride} onOpenChange={setAdvancedOpen}>
+        {/* Kept open while an override is set, so it is never hidden. */}
+        <Collapsible open={advancedOpen || capabilityOverride} onOpenChange={setAdvancedOpen}>
+          <div className="flex flex-col gap-1">
             <CollapsibleTrigger asChild>
-              <Button type="button" variant="ghost" size="sm" className="group -ml-2 w-fit" disabled={capabilityOverride}>
+              <Button
+                type="button"
+                variant="ghost"
+                className="group -ml-3 w-fit text-base font-medium"
+                disabled={capabilityOverride}
+              >
                 <ChevronRight className="transition-transform group-data-[state=open]:rotate-90" />
-                Advanced
+                Capability overrides
               </Button>
             </CollapsibleTrigger>
-            <CollapsibleContent className="pt-3">
-              <div className="grid gap-4 @md/field-group:grid-cols-2">
-                {choiceField("thinkingSupport")}
-                {choiceField("toolSupport")}
-              </div>
-            </CollapsibleContent>
-          </Collapsible>
-        </Section>
+            <FieldDescription>
+              Detected per model (shown under What will run). Only set these when detection is wrong.
+            </FieldDescription>
+          </div>
+          <CollapsibleContent className="pt-4">
+            <div className="grid gap-4 @md/field-group:grid-cols-2">
+              {choiceField("thinkingSupport")}
+              {choiceField("toolSupport")}
+            </div>
+          </CollapsibleContent>
+        </Collapsible>
       </>
     ),
     findings: (

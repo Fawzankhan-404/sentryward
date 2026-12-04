@@ -268,7 +268,7 @@ describe("Configuration page", { timeout: 20_000 }, () => {
     ])
 
     await openTab("LLM Config")
-    for (const name of ["Connection and models", "Per-purpose models", "Model calls"]) {
+    for (const name of ["Primary model", "Per-purpose models", "Model calls"]) {
       expect(screen.getByRole("group", { name })).toBeInTheDocument()
     }
     await openTab("Finding Types")
@@ -449,7 +449,7 @@ describe("Configuration page", { timeout: 20_000 }, () => {
     await userEvent.click(screen.getByRole("option", { name: /OpenAI/ }))
     await userEvent.click(screen.getByRole("combobox", { name: "Thinking" }))
     await userEvent.click(screen.getByRole("option", { name: "Medium (8k tokens)" }))
-    await userEvent.click(screen.getByRole("button", { name: "Advanced" }))
+    await userEvent.click(screen.getByRole("button", { name: "Capability overrides" }))
     await userEvent.click(screen.getByRole("combobox", { name: "Tool support" }))
     await userEvent.click(screen.getByRole("option", { name: "No tools" }))
 
@@ -1681,7 +1681,7 @@ describe("LLM tab", { timeout: 20_000 }, () => {
     expect(screen.getByRole("link", { name: "Set model prices" })).toHaveAttribute("href", "/llm-connections")
   })
 
-  it("shows the profile on every tab and keeps connection capabilities under Advanced unless overridden", async () => {
+  it("shows the profile on every tab and keeps capability overrides collapsed unless one is set", async () => {
     mockApi(globalRoutes())
     const { unmount } = renderWithProviders(<App />, { route: "/configuration?tab=files" })
 
@@ -1692,7 +1692,7 @@ describe("LLM tab", { timeout: 20_000 }, () => {
     expect(within(scopeCard).getByRole("combobox", { name: "Profile" })).toBeInTheDocument()
     await openTab("LLM Config")
     expect(screen.queryByRole("combobox", { name: "Tool support" })).not.toBeInTheDocument()
-    await userEvent.click(screen.getByRole("button", { name: "Advanced" }))
+    await userEvent.click(screen.getByRole("button", { name: "Capability overrides" }))
     expect(screen.getByRole("combobox", { name: "Tool support" })).toBeInTheDocument()
     unmount()
 
@@ -1748,6 +1748,18 @@ describe("LLM tab", { timeout: 20_000 }, () => {
     await userEvent.click(screen.getByRole("combobox", { name: "Thinking" }))
     await userEvent.click(screen.getByRole("option", { name: "Off" }))
     expect(screen.getByLabelText("Temperature")).toBeEnabled()
+  })
+
+  it("names the model this scope runs as what an empty per-purpose model falls back to", async () => {
+    mockApi(globalRoutes())
+    renderWithProviders(<App />, { route: "/configuration" })
+
+    const verifyModel = await screen.findByLabelText("Verification model")
+    await waitFor(() => expect(verifyModel).toHaveAttribute("placeholder", "Same as model (anthropic/claude-sonnet-5-5)"))
+    await selectOpenAiConnection()
+    await userEvent.type(screen.getByLabelText("Model"), "openai/gpt-5")
+    expect(screen.getByLabelText("Verification model")).toHaveAttribute("placeholder", "Same as model (openai/gpt-5)")
+    expect(screen.getByLabelText("PR summary model")).toHaveAttribute("placeholder", "Same as model (openai/gpt-5)")
   })
 })
 
