@@ -14,6 +14,54 @@ publication step with: verify the GitHub release was published from the
 changelog section, with its upgrade notes and the right Latest or pre-release
 marking. The first full check of this job is the next real tag push.
 
+## 0.5.0 preparation (2026-12-04)
+
+Release metadata is prepared for `v0.5.0`. Both package manifests and
+lockfile root entries use `0.5.0`, and the production env example and README
+pin it. The changelog's `0.5.0` section has the release notes, upgrade notes
+(database backup, the `sign_in_identities` migration, `PASSWORD_LOGIN`, the
+quieter output defaults and the `sentryward/review` status, settings
+revisions on save) and comparison link. Every merged pull request since
+`v0.4.0` with a user-facing change has an entry; #263 (contributing guide and
+docs) has none. The client now pins Mermaid's `dompurify` to ^3.5.0, recorded
+under Security.
+
+### Verification
+
+- Server: 2475 tests pass, type check passes, and Prisma schema
+  validation passes.
+- Client: 790 tests pass with `--maxWorkers=2`; type check, lint and
+  production build pass (rerun after the `dompurify` override). Lint reports
+  the same two Fast Refresh warnings in `AuthProvider.tsx` as 0.4.0, and the
+  build reports the same chunk-size warning.
+- The production Compose file renders with `.env.production.example` (and
+  placeholder secrets), using image `ghcr.io/rdlugs/sentryward:0.5.0`.
+- The release workflow's notes extraction, run locally against the changelog,
+  finds the `0.5.0` section and its compare link.
+- Dependency audits: server reports zero findings with and without dev
+  dependencies. Client first reported one high runtime finding, `dompurify`
+  3.4.17 under Mermaid
+  ([GHSA-qm7q-q8h9-jg8q](https://github.com/advisories/GHSA-qm7q-q8h9-jg8q),
+  [GHSA-hrxw-jjj6-2g2j](https://github.com/advisories/GHSA-hrxw-jjj6-2g2j));
+  after the override (3.5.1 installed) it reports zero findings with and
+  without dev dependencies. The eight development tooling findings carried
+  since 0.3.0 no longer appear.
+- Not performed: a production image build, an upgrade from a 0.4.0 database, a
+  browser walkthrough, a live forge/model review, or hosted CI on the
+  preparation commit.
+
+### Publication steps
+
+- [ ] Authorize staging and committing the preparation changes.
+- [ ] Push the approved commit and obtain passing hosted CI for it.
+- [ ] Create and push `v0.5.0` on that verified commit.
+- [ ] Verify both architecture images are published to GHCR and `latest` moved.
+- [ ] Verify the GitHub release was published from the `0.5.0` changelog
+  section, with its upgrade notes and marked Latest (this is the release
+  job's first real run).
+- [ ] Plan removal of the body-only `X-Sentryward-Signature` header for 0.6.0,
+  as the deprecation notice promises.
+
 ## 0.4.0 preparation (2026-11-07)
 
 Release metadata is prepared for `v0.4.0`. Both package manifests and

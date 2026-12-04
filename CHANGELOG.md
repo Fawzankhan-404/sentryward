@@ -8,6 +8,15 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-04
+
+Sentryward remains pre-1.0, and this release changes some default behaviour:
+reviews post less by default (no commit status, finding counts or high-level
+summary unless turned on), and API callers that save settings must send the
+revision they read. The body-only `X-Sentryward-Signature` webhook header is
+deprecated and will be removed in 0.6.0. AI findings still need human
+verification.
+
 ### Added
 
 - Deep review cost controls. `review.deep.scope: relevant` skips a specialist
@@ -824,6 +833,8 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
 
 ### Upgrade notes
 
+- Back up the database and `ENCRYPTION_KEY` before upgrading. The server
+  applies this release's migrations on start.
 - The `sign_in_identities` migration makes `users.password_hash` nullable and
   adds the `user_identities` and `sign_in_states` tables; it runs on start.
 - Before setting `PASSWORD_LOGIN=disabled`, link a provider to admin accounts:
@@ -1122,6 +1133,12 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   refused before they are normalized.
 - A failed invite resend logs the invite id as a `console.warn` argument rather
   than inside its format string.
+- The client pins Mermaid's `dompurify` to ^3.5.0 through an npm override,
+  closing two `SAFE_FOR_TEMPLATES` bypass advisories
+  ([GHSA-qm7q-q8h9-jg8q](https://github.com/advisories/GHSA-qm7q-q8h9-jg8q),
+  [GHSA-hrxw-jjj6-2g2j](https://github.com/advisories/GHSA-hrxw-jjj6-2g2j)).
+  Sentryward renders diagrams with Mermaid's strict security level and does not
+  set that option.
 
 ## [0.4.0] - 2026-11-07
 
@@ -2167,7 +2184,8 @@ boundaries.
 - The Docker Compose setup is for development, not public production hosting.
 - Registration is open, with no invitation gate.
 
-[Unreleased]: https://github.com/rdlugs/sentryward/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/rdlugs/sentryward/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/rdlugs/sentryward/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/rdlugs/sentryward/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/rdlugs/sentryward/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/rdlugs/sentryward/compare/v0.1.0...v0.2.0
