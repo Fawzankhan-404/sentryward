@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { env } from "../src/config/env.ts";
 import { isInternalHost, isPrivateAddress } from "../src/lib/hostSafety.ts";
 import { csvField, csvRow } from "../src/lib/csv.ts";
 import {
@@ -193,6 +194,26 @@ describe("guardModels", () => {
     expect(() => guard.allow("openai/gpt-5")).toThrow(POLICY_PREFIX);
     expect(() => guard.allow("google/gemini-2.5-pro")).toThrow("was not checked");
     expect([...guard.rejected.keys()]).toEqual(["openai/gpt-5"]);
+  });
+
+  it("fails the run on a private custom host in production, unless private hosts are allowed", async () => {
+    const original = { nodeEnv: env.NODE_ENV, allow: env.LLM_ALLOW_PRIVATE_HOSTS };
+    const resolve = resolver({ "ollama.lan": ["10.0.0.5"], "api.anthropic.com": ["10.0.0.6"] });
+    const baseUrls = { ollama: "http://ollama.lan:11434/v1" };
+    try {
+      env.NODE_ENV = "production";
+      env.LLM_ALLOW_PRIVATE_HOSTS = false;
+      await expect(guardModels(policy(), ["ollama/qwen3"], undefined, baseUrls, resolve)).rejects.toThrow(
+        "LLM host ollama.lan is not allowed",
+      );
+      // Official hosts are not re-resolved, so a split-horizon DNS for them never fails a run.
+      await expect(guardModels(policy(), ["anthropic/claude-sonnet-4-5"], undefined, {}, resolve)).resolves.toBeDefined();
+      env.LLM_ALLOW_PRIVATE_HOSTS = true;
+      await expect(guardModels(policy(), ["ollama/qwen3"], undefined, baseUrls, resolve)).resolves.toBeDefined();
+    } finally {
+      env.NODE_ENV = original.nodeEnv;
+      env.LLM_ALLOW_PRIVATE_HOSTS = original.allow;
+    }
   });
 });
 

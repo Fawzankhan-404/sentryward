@@ -1,5 +1,14 @@
-import { describe, expect, it } from "vitest";
-import { assertPublicHostname, isInternalHost, isNonPublicAddress, isPrivateAddress, type Resolve } from "../src/lib/hostSafety.ts";
+import { afterEach, describe, expect, it } from "vitest";
+import { env } from "../src/config/env.ts";
+import {
+  assertPublicHostname,
+  assertSafeLlmBaseUrl,
+  isInternalHost,
+  isNonPublicAddress,
+  isPrivateAddress,
+  type Resolve,
+} from "../src/lib/hostSafety.ts";
+import { trimTrailingSlashes } from "../src/lib/slashes.ts";
 
 const resolver =
   (table: Record<string, string[]>): Resolve =>
@@ -111,5 +120,53 @@ describe("assertPublicHostname", () => {
 
   it("refuses a name that does not resolve", async () => {
     await expect(assertPublicHostname("missing.example", "URL", resolve)).rejects.toThrow("Could not resolve");
+  });
+});
+
+describe("assertSafeLlmBaseUrl", () => {
+  const resolve = resolver({ "ollama.lan": ["192.168.1.20"], "router.example": ["140.82.112.3"] });
+  const original = { nodeEnv: env.NODE_ENV, allow: env.LLM_ALLOW_PRIVATE_HOSTS };
+
+  afterEach(() => {
+    env.NODE_ENV = original.nodeEnv;
+    env.LLM_ALLOW_PRIVATE_HOSTS = original.allow;
+  });
+
+  it("refuses private hosts in production, over http or https", async () => {
+    env.NODE_ENV = "production";
+    env.LLM_ALLOW_PRIVATE_HOSTS = false;
+    for (const url of ["http://ollama.lan:11434/v1", "http://127.0.0.1:11434/v1", "https://[::1]/v1"]) {
+      await expect(assertSafeLlmBaseUrl(url, resolve), url).rejects.toThrow("resolves to a private address");
+    }
+    await expect(assertSafeLlmBaseUrl("ftp://router.example/v1", resolve)).rejects.toThrow("http or https");
+  });
+
+  it("allows public hosts over plain http in production", async () => {
+    env.NODE_ENV = "production";
+    env.LLM_ALLOW_PRIVATE_HOSTS = false;
+    await expect(assertSafeLlmBaseUrl("http://router.example/v1", resolve)).resolves.toBeUndefined();
+  });
+
+  it("allows private hosts when LLM_ALLOW_PRIVATE_HOSTS is set, and outside production", async () => {
+    env.NODE_ENV = "production";
+    env.LLM_ALLOW_PRIVATE_HOSTS = true;
+    await expect(assertSafeLlmBaseUrl("http://ollama.lan:11434/v1", resolve)).resolves.toBeUndefined();
+    env.NODE_ENV = "development";
+    env.LLM_ALLOW_PRIVATE_HOSTS = false;
+    await expect(assertSafeLlmBaseUrl("http://127.0.0.1:11434/v1", resolve)).resolves.toBeUndefined();
+  });
+});
+
+describe("trimTrailingSlashes", () => {
+  it("trims only trailing slashes", () => {
+    expect(trimTrailingSlashes("https://host/v1///")).toBe("https://host/v1");
+    expect(trimTrailingSlashes("https://host/v1")).toBe("https://host/v1");
+    expect(trimTrailingSlashes("///")).toBe("");
+  });
+
+  it("stays linear on a long run of slashes that does not end the string", () => {
+    const started = performance.now();
+    trimTrailingSlashes(`${"/".repeat(200_000)}x`);
+    expect(performance.now() - started).toBeLessThan(200);
   });
 });

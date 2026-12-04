@@ -154,6 +154,25 @@ export async function assertSafeUrl(url: string): Promise<void> {
   await assertPublicHostname(parsed.hostname, "URL");
 }
 
+// A custom LLM base URL is called with the workspace's key. Unlike a forge or
+// webhook, plain http is allowed (Ollama rarely has TLS), and private hosts are
+// an explicit opt-in (LLM_ALLOW_PRIVATE_HOSTS) because a self-hosted model on
+// the LAN is a supported setup. Same DNS-rebinding caveat as above.
+export async function assertSafeLlmBaseUrl(baseUrl: string, resolve: Resolve = resolveAll): Promise<void> {
+  const parsed = new URL(baseUrl);
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new HttpError(400, "API base URL must use http or https");
+  }
+  await assertSafeLlmHost(parsed.hostname, resolve);
+}
+
+export async function assertSafeLlmHost(hostname: string, resolve: Resolve = resolveAll): Promise<void> {
+  if (env.NODE_ENV !== "production" || env.LLM_ALLOW_PRIVATE_HOSTS) {
+    return;
+  }
+  await assertPublicHostname(hostname, "API base URL", resolve);
+}
+
 // Whether a host is reached on this machine or the private network: the test
 // behind local-only mode, applied in every environment. Names are trusted only
 // by what they resolve to (Docker service names and host.docker.internal pass

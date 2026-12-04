@@ -1074,6 +1074,18 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
   tar 8, so building `re2` from source (only needed when no prebuilt binary
   matches the platform and Node version) fails until node-gyp releases tar 8
   support (nodejs/node-gyp#3396).
+- In production, a custom LLM base URL must resolve to public addresses: saving
+  or testing a connection refuses a private host, and a review, thread reply or
+  rule suggestion whose model would be called on one fails before any request
+  goes out (official provider hosts are not re-checked). Plain http is still
+  allowed. Set `LLM_ALLOW_PRIVATE_HOSTS=true` to keep Ollama or another model
+  on localhost, `host.docker.internal` or the LAN.
+- Trailing slashes on LLM base URLs and folder paths are trimmed without a
+  backtracking regex, so a value made of many slashes no longer takes
+  quadratic time, and folder paths far over the 300-character limit are
+  refused before they are normalized.
+- A failed invite resend logs the invite id as a `console.warn` argument rather
+  than inside its format string.
 
 ## [0.4.0] - 2026-11-07
 

@@ -48,7 +48,7 @@ type Dir = ListQuery["dir"];
 
 // Severity is stored most severe first, so "desc" (most severe on top) reads
 // the enum backwards, as on the findings list.
-const SORT_ORDER: Record<ListQuery["sort"], (dir: Dir) => Prisma.BacklogItemOrderByWithRelationInput> = {
+const SORT_BY: Record<ListQuery["sort"], (dir: Dir) => Prisma.BacklogItemOrderByWithRelationInput> = {
   title: (dir) => ({ title: dir }),
   severity: (dir) => ({ severity: dir === "desc" ? "asc" : "desc" }),
   repository: (dir) => ({ repository: { fullPath: dir } }),
@@ -57,6 +57,9 @@ const SORT_ORDER: Record<ListQuery["sort"], (dir: Dir) => Prisma.BacklogItemOrde
   firstSeenAt: (dir) => ({ firstSeenAt: dir }),
   lastSeenAt: (dir) => ({ lastSeenAt: dir }),
 };
+// A Map, not an indexed object, so a sort key can never reach an inherited
+// property such as "constructor" (zod already limits it to the keys above).
+const SORT_ORDER = new Map(Object.entries(SORT_BY) as [ListQuery["sort"], (typeof SORT_BY)[ListQuery["sort"]]][]);
 
 // "#12" (GitHub) and "!12" (GitLab) are how people write change numbers.
 const NUMBER_QUERY = /^[#!]?(\d{1,9})$/;
@@ -99,7 +102,7 @@ export async function listBacklog(req: Request, res: Response) {
     prisma.backlogItem.findMany({
       where,
       // The id tiebreak keeps rows from shifting between pages when values collide.
-      orderBy: [SORT_ORDER[sort](dir), { id: "desc" }],
+      orderBy: [SORT_ORDER.get(sort)!(dir), { id: "desc" }],
       skip: (page - 1) * limit,
       take: limit,
       select: listFields,

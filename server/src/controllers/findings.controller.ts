@@ -46,7 +46,7 @@ type Dir = ListQuery["dir"];
 // Severity is stored most severe first, so "desc" (most severe on top) reads
 // the enum backwards. Authors are unknown for backfilled rows; those go last
 // either way.
-const SORT_ORDER: Record<ListQuery["sort"], (dir: Dir) => Prisma.FindingOrderByWithRelationInput> = {
+const SORT_BY: Record<ListQuery["sort"], (dir: Dir) => Prisma.FindingOrderByWithRelationInput> = {
   title: (dir) => ({ title: dir }),
   number: (dir) => ({ number: dir }),
   repository: (dir) => ({ repository: { fullPath: dir } }),
@@ -57,6 +57,9 @@ const SORT_ORDER: Record<ListQuery["sort"], (dir: Dir) => Prisma.FindingOrderByW
   author: (dir) => ({ author: { sort: dir, nulls: "last" } }),
   lastSeenAt: (dir) => ({ lastSeenAt: dir }),
 };
+// A Map, not an indexed object, so a sort key can never reach an inherited
+// property such as "constructor" (zod already limits it to the keys above).
+const SORT_ORDER = new Map(Object.entries(SORT_BY) as [ListQuery["sort"], (typeof SORT_BY)[ListQuery["sort"]]][]);
 
 type BreakdownRow<K> = { key: K; found: number; falsePositives: number; rate: number | null };
 
@@ -102,7 +105,7 @@ export async function listFindings(req: Request, res: Response) {
     prisma.finding.findMany({
       where,
       // The id tiebreak keeps rows from shifting between pages when values collide.
-      orderBy: [SORT_ORDER[sort](dir), { id: "desc" }],
+      orderBy: [SORT_ORDER.get(sort)!(dir), { id: "desc" }],
       skip: (page - 1) * limit,
       take: limit,
       select: listFields,
