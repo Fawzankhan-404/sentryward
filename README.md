@@ -426,7 +426,7 @@ docker compose -f docker-compose.prod.yml --env-file .env.production up -d
 ```
 
 Images are published for `linux/amd64` and `linux/arm64` on each release tag.
-`SENTRYWARD_VERSION` picks the tag (for example `0.4.0`). `latest` follows the
+`SENTRYWARD_VERSION` picks the tag (for example `0.5.0`). `latest` follows the
 newest stable release only; pin a version for controlled upgrades. To build
 from source instead, set `SENTRYWARD_VERSION` to a local name and run
 `docker compose -f docker-compose.prod.yml --env-file .env.production build server`
@@ -535,7 +535,7 @@ start.
 | `WORKER_STOP_GRACE_PERIOD` | no | `15m` | Production Compose only: how long a stop waits before killing the worker |
 | `REVIEW_RETENTION_DAYS` | no | unset (keep everything) | Fallback retention period; see [Retention](#retention) |
 | **Production image** | | | |
-| `SENTRYWARD_VERSION` | yes in production | none | Image tag to run, for example `0.4.0` |
+| `SENTRYWARD_VERSION` | yes in production | none | Image tag to run, for example `0.5.0` |
 
 ### Worker tuning
 
