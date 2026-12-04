@@ -49,6 +49,7 @@ import { useOverviewExpansion } from "@/features/reviews/detail/useOverviewExpan
 import { PROVIDERS } from "@/features/forge/providers"
 import { changeLabel } from "@/features/reviews/links"
 import { copyToClipboard } from "@/lib/clipboard"
+import { plural } from "@/lib/plural"
 import { isActive, type ChangedFile, type Finding, type ReviewDetail, type ReviewResult } from "@/features/reviews/types"
 import { useReviewMarkdown } from "@/features/reviews/useReviewMarkdown"
 
@@ -207,7 +208,7 @@ function ReviewView({
           <Button variant="outline" size="sm" className="self-start lg:hidden" onClick={() => setFilesOpen(true)}>
             <FolderTree />
             {file ? file.path.split("/").pop() : "Overview"}
-            {files && <span className="text-muted-foreground">· {files.length} files</span>}
+            {files && <span className="text-muted-foreground">· {plural(files.length, "file")}</span>}
           </Button>
           <SheetContent side="left" className="w-80 overflow-y-auto p-3">
             <SheetHeader className="sr-only">
