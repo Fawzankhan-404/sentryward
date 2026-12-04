@@ -2,7 +2,15 @@ import { describe, expect, it } from "vitest";
 import { loadReviewConfig } from "../src/review/config/load.ts";
 import { parseRepoFile } from "../src/review/config/repoFile.ts";
 import { NO_APPROVED_AUTHOR, resolveConfig } from "../src/review/config/resolve.ts";
-import { DEFAULT_CONFIG, configOverrideSchema, configSchema, dashboardOverrideSchema, type ConfigOverride } from "../src/review/config/schema.ts";
+import {
+  DEFAULT_CONFIG,
+  configOverrideSchema,
+  configSchema,
+  dashboardOverrideSchema,
+  directoryPathSchema,
+  normalizeDirectory,
+  type ConfigOverride,
+} from "../src/review/config/schema.ts";
 import type { ReviewResult } from "../src/review/core/models.ts";
 import type { ForgeAdapter } from "../src/review/forge/types.ts";
 import { approvalDecision } from "../src/review/publish/approve.ts";
@@ -750,5 +758,25 @@ describe("loadReviewConfig", () => {
 
     expect(loaded.config).toEqual(DEFAULT_CONFIG);
     expect(loaded.warnings[0]).toMatch(/no longer valid/);
+  });
+});
+
+describe("normalizeDirectory", () => {
+  it("trims, collapses and strips slashes as before", () => {
+    expect(normalizeDirectory("  ./packages//api/ ")).toBe("packages/api");
+    expect(normalizeDirectory("\\packages\\web\\")).toBe("packages/web");
+    expect(normalizeDirectory("///apps///")).toBe("apps");
+    expect(normalizeDirectory(".//apps")).toBe("apps");
+    expect(normalizeDirectory("/./apps")).toBe("./apps");
+  });
+
+  it("stays linear on a long run of slashes", () => {
+    const started = performance.now();
+    normalizeDirectory(`${"/".repeat(200_000)}x`);
+    expect(performance.now() - started).toBeLessThan(200);
+  });
+
+  it("refuses oversized input before normalizing it", () => {
+    expect(directoryPathSchema.safeParse("/".repeat(10_000)).success).toBe(false);
   });
 });

@@ -1,6 +1,8 @@
 import { APICallError } from "ai";
 import { z } from "zod";
+import { assertSafeLlmBaseUrl } from "../lib/hostSafety.ts";
 import { HttpError } from "../lib/httpError.ts";
+import { trimTrailingSlashes } from "../lib/slashes.ts";
 import { excerpt } from "../review/llm/format.ts";
 import { createGenerate, type Endpoint, type Generate, type ProviderName } from "../review/llm/providers.ts";
 
@@ -55,7 +57,7 @@ function hasModels(provider: ProviderName, body: unknown) {
 }
 
 export function normalizeBaseUrl(baseUrl: string) {
-  return baseUrl.replace(/\/+$/, "");
+  return trimTrailingSlashes(baseUrl);
 }
 
 // Lists are paged; one large page covers every catalogue these hosts serve
@@ -81,6 +83,15 @@ async function fetchModelList(
   const url = modelListUrl(provider, baseUrl, apiKey);
   const pageSize = LIST_PAGE_SIZE[provider];
   if (fullList && pageSize && !customBaseUrl) url.searchParams.set(...pageSize);
+
+  if (customBaseUrl) {
+    try {
+      await assertSafeLlmBaseUrl(url.href);
+    } catch (error) {
+      const message = error instanceof HttpError ? error.message : "Could not check this API host";
+      throw connectionError("unreachable", "baseUrl", message);
+    }
+  }
 
   let response: Response;
   try {

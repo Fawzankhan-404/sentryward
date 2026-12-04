@@ -98,7 +98,7 @@ export async function resendInvite(id: string, inviterName: string, workspace?: 
   try {
     await sendInviteEmail({ to: existing.email, link: inviteLink(token), inviterName, workspace });
   } catch (err) {
-    console.warn(`Could not resend invite ${id}`, err);
+    console.warn("Could not resend invite %s", id, err);
     throw new HttpError(502, "Could not send the email");
   }
   return prisma.invite.update({

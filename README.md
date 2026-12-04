@@ -1840,6 +1840,11 @@ Ollama running on the Docker host, use `http://host.docker.internal:11434/v1`.
 The API key is optional. Select the Ollama connection in Review settings > LLM
 and use the `ollama/<model>` form, for example `ollama/qwen3`.
 
+With `NODE_ENV=production` the server refuses a custom base URL that resolves
+to a private or loopback address, so a connection cannot be pointed at internal
+services. To run Ollama on the Docker host or the LAN in production, set
+`LLM_ALLOW_PRIVATE_HOSTS=true` on the server and worker.
+
 ### `.sentryward.yaml` reference
 
 Every key is optional. Values in the example below are the built-in defaults,

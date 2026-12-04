@@ -591,12 +591,15 @@ export function normalizeDirectory(path: string): string {
     .trim()
     .replace(/\\/g, "/")
     .replace(/^(\.\/)+/, "")
-    .replace(/^\/+|\/+$/g, "")
-    .replace(/\/{2,}/g, "/");
+    .replace(/\/{2,}/g, "/")
+    .replace(/^\/|\/$/g, "");
 }
 
 export const directoryPathSchema = z
   .string()
+  // A loose cap before normalizing, so oversized input is refused without
+  // being scanned; the exact limit applies to the normalized path below.
+  .max(MAX_DIRECTORY_CHARS * 4, `Use at most ${MAX_DIRECTORY_CHARS} characters`)
   .transform(normalizeDirectory)
   .pipe(
     z

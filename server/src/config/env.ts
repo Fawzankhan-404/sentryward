@@ -106,6 +106,11 @@ const envSchema = z.object({
       z.coerce.number().int().nonnegative(),
     ]),
   ),
+  // A custom LLM base URL is called by the server, so in production it must
+  // resolve to public addresses unless this is set. Self-hosted Ollama on
+  // localhost, host.docker.internal or the LAN needs it.
+  LLM_ALLOW_PRIVATE_HOSTS: optionalString(z.enum(["true", "false"]))
+    .transform((value) => value === "true"),
 });
 
 const parsedEnvSchema = envSchema

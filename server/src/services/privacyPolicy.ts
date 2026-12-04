@@ -1,5 +1,6 @@
 import { env } from "../config/env.ts";
-import { isInternalHost, type Resolve } from "../lib/hostSafety.ts";
+import { assertSafeLlmHost, isInternalHost, type Resolve } from "../lib/hostSafety.ts";
+import { HttpError } from "../lib/httpError.ts";
 import { prisma } from "../lib/prisma.ts";
 import {
   PROVIDERS,
@@ -226,6 +227,24 @@ export interface ModelGuard {
   target: (model: string) => LlmTarget;
 }
 
+const OFFICIAL_HOSTNAMES = new Set(Object.values(OFFICIAL_BASE_URLS).map((url) => new URL(url).hostname));
+
+// Saving a base URL already refuses a private host in production; checked again
+// at run time for a URL saved before that check existed (or a legacy dashboard
+// endpoint) and for a host whose DNS has moved since. Unlike a policy
+// violation this fails the run outright: the setting is wrong for every model.
+async function assertSafeCustomHosts(targets: LlmTarget[], resolve?: Resolve) {
+  const custom = new Set(targets.map((target) => target.hostname).filter((hostname) => !OFFICIAL_HOSTNAMES.has(hostname)));
+  for (const hostname of custom) {
+    try {
+      await assertSafeLlmHost(hostname, resolve);
+    } catch (error) {
+      const reason = error instanceof HttpError ? error.message : String(error);
+      throw new Error(`LLM host ${hostname} is not allowed: ${reason}. Set LLM_ALLOW_PRIVATE_HOSTS=true on the server to allow private hosts`);
+    }
+  }
+}
+
 // Checks every model a run may call once, before any request goes out.
 export async function guardModels(
   policy: EffectivePolicy,
@@ -235,6 +254,7 @@ export async function guardModels(
   resolve?: Resolve,
 ): Promise<ModelGuard> {
   const target = targetOf(endpoint, baseUrls);
+  await assertSafeCustomHosts(models.map(target), resolve);
   const checked = new Set<string>();
   const rejected = new Map<string, PolicyViolation>();
   for (const model of new Set(models)) {
