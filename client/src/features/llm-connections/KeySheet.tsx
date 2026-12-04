@@ -4,6 +4,7 @@ import { zodResolver } from "@hookform/resolvers/zod"
 import { ChevronRight, ExternalLink, Loader2 } from "lucide-react"
 import { toast } from "sonner"
 import { z } from "zod"
+import { SearchableSelect } from "@/components/SearchableSelect"
 import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
@@ -153,25 +154,98 @@ function storedNote(credential: ApiKey) {
   return credential.serverDefault ? "Reviews currently use the server's key." : null
 }
 
-// One provider at a time: the card it was opened from decides which, so there
-// is no provider picker. The parent keys it by provider so each open starts
-// from that provider's stored host.
+function ProviderNote({ credential }: { credential: ApiKey }) {
+  const provider = LLM_PROVIDERS[credential.provider]
+  const note = storedNote(credential)
+  return (
+    <div className="flex flex-col gap-1 text-sm text-muted-foreground">
+      <p>
+        {provider.keyUrl ? (
+          <>
+            Create a key at{" "}
+            <a
+              href={`https://${provider.keyUrl}`}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 text-foreground underline underline-offset-4"
+            >
+              {provider.keyUrl}
+              <ExternalLink className="size-3.5" />
+            </a>
+            .
+          </>
+        ) : (
+          "Connect to an Ollama server that exposes its OpenAI-compatible API."
+        )}
+      </p>
+      {note && <p>{note}</p>}
+    </div>
+  )
+}
+
+// Add mode: the providers with nothing stored, so connecting one never
+// replaces a key by surprise. One the privacy policy refuses can be seen but
+// not picked.
+function AddForm({ choices, onSaved }: { choices: ApiKey[]; onSaved: () => void }) {
+  const [selected, setSelected] = useState<LlmProvider | undefined>(
+    () => choices.find((choice) => !choice.blocked)?.provider,
+  )
+  const credential = choices.find((choice) => choice.provider === selected)
+  return (
+    <>
+      <Field>
+        <FieldLabel htmlFor="llm-provider">Provider</FieldLabel>
+        <SearchableSelect
+          id="llm-provider"
+          value={selected}
+          onValueChange={(value) => setSelected(value as LlmProvider)}
+          placeholder="Choose a provider"
+          options={choices.map((choice) => ({
+            value: choice.provider,
+            label: LLM_PROVIDERS[choice.provider].label,
+            icon: LLM_PROVIDERS[choice.provider].icon,
+            disabled: choice.blocked,
+            description: choice.blocked
+              ? "Blocked by policy"
+              : choice.serverDefault
+                ? "Replaces the server's key"
+                : undefined,
+          }))}
+        />
+      </Field>
+      {credential && (
+        <>
+          <ProviderNote credential={credential} />
+          {/* Keyed by provider so each pick starts from its own default host. */}
+          <KeyForm key={credential.provider} credential={credential} onSaved={onSaved} />
+        </>
+      )}
+    </>
+  )
+}
+
+// Two modes: a row's Replace key decides the provider (`credential`), so there
+// is no picker; the Add connection button passes `choices` instead and the
+// sheet asks which provider. The parent keys it so each open starts afresh.
 export function KeySheet({
   credential,
+  choices,
   open,
   onOpenChange,
 }: {
   credential: ApiKey | null
+  // The providers with nothing stored, for add mode (credential null).
+  choices?: ApiKey[]
   open: boolean
   onOpenChange: (open: boolean) => void
 }) {
   const provider = credential ? LLM_PROVIDERS[credential.provider] : null
-  const note = credential ? storedNote(credential) : null
+  const close = () => onOpenChange(false)
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent className="overflow-y-auto data-[side=right]:sm:max-w-lg">
-        {credential && provider && (
+        {credential && provider ? (
           <>
             <SheetHeader>
               <SheetTitle className="flex items-center gap-2">
@@ -181,31 +255,22 @@ export function KeySheet({
               <SheetDescription>Keys are encrypted at rest.</SheetDescription>
             </SheetHeader>
             <div className="flex flex-col gap-6 px-4 pb-4">
-              <div className="flex flex-col gap-1 text-sm text-muted-foreground">
-                <p>
-                  {provider.keyUrl ? (
-                    <>
-                      Create a key at{" "}
-                      <a
-                        href={`https://${provider.keyUrl}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 text-foreground underline underline-offset-4"
-                      >
-                        {provider.keyUrl}
-                        <ExternalLink className="size-3.5" />
-                      </a>
-                      .
-                    </>
-                  ) : (
-                    "Connect to an Ollama server that exposes its OpenAI-compatible API."
-                  )}
-                </p>
-                {note && <p>{note}</p>}
-              </div>
-              <KeyForm credential={credential} onSaved={() => onOpenChange(false)} />
+              <ProviderNote credential={credential} />
+              <KeyForm credential={credential} onSaved={close} />
             </div>
           </>
+        ) : (
+          choices && (
+            <>
+              <SheetHeader>
+                <SheetTitle>Add connection</SheetTitle>
+                <SheetDescription>Connect an LLM provider for reviews. Keys are encrypted at rest.</SheetDescription>
+              </SheetHeader>
+              <div className="flex flex-col gap-6 px-4 pb-4">
+                <AddForm choices={choices} onSaved={close} />
+              </div>
+            </>
+          )
         )}
       </SheetContent>
     </Sheet>

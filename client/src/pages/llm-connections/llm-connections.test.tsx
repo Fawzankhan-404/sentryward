@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { describe, expect, it } from "vitest"
 import { act, screen, waitFor, within } from "@testing-library/react"
 import { focusManager } from "@tanstack/react-query"
 import userEvent from "@testing-library/user-event"
 import { App } from "@/App"
 import { jsonResponse, renderWithProviders } from "@/test/renderWithProviders"
 import { mockApi, testUser, testWorkspaces } from "@/test/apiRoutes"
+import { setViewportWidth } from "@/test/viewport"
 
 const noKeys = {
   keys: [
@@ -33,13 +34,39 @@ function calls(fetchSpy: ReturnType<typeof mockApi>, method: string, path: strin
   return fetchSpy.mock.calls.filter(([url, init]) => String(url) === path && (init?.method ?? "GET") === method)
 }
 
-function card(name: string) {
-  return screen.getByRole("listitem", { name })
+function row(name: string) {
+  return screen.getByRole("row", { name })
+}
+
+// The body rows in display order, by provider label.
+function providers() {
+  return within(screen.getByRole("table", { name: "LLM providers" }))
+    .getAllByRole("row")
+    .map((item) => item.getAttribute("aria-label"))
+    .filter(Boolean)
 }
 
 async function openFromMenu(provider: string, item: string) {
   await userEvent.click(await screen.findByRole("button", { name: `Actions for ${provider}` }))
   await userEvent.click(await screen.findByRole("menuitem", { name: item }))
+}
+
+const withAnthropic = { keys: [storedAnthropic, ...noKeys.keys.slice(1)] }
+
+const asMember = testWorkspaces.map((workspace) => ({ ...workspace, role: "member" }))
+const memberRoutes = {
+  "GET /api/auth/me": { user: testUser, workspaces: asMember },
+  "GET /api/workspaces": { workspaces: asMember },
+}
+
+// Opens the Add connection sheet and picks `provider` in it.
+async function addConnection(provider: string) {
+  await userEvent.click(await screen.findByRole("button", { name: "Add connection" }))
+  const sheet = await screen.findByRole("dialog")
+  await userEvent.click(within(sheet).getByRole("combobox", { name: "Provider" }))
+  await userEvent.click(await screen.findByRole("option", { name: new RegExp(`^${provider}`) }))
+  expect(within(sheet).getByRole("combobox", { name: "Provider" })).toHaveTextContent(provider)
+  return sheet
 }
 
 describe("LLM Connections page", () => {
@@ -50,20 +77,21 @@ describe("LLM Connections page", () => {
     await userEvent.click(await screen.findByRole("link", { name: "LLM Connections" }))
 
     expect(await screen.findByRole("heading", { name: "LLM Connections" })).toBeInTheDocument()
-    expect(await screen.findByRole("list", { name: "LLM providers" })).toBeInTheDocument()
+    expect(await screen.findByText("No LLM connections yet")).toBeInTheDocument()
   })
 
   it("redirects the old settings tab", async () => {
     mockApi({ "GET /api/settings/api-keys": noKeys })
     renderWithProviders(<App />, { route: "/settings?tab=api-keys" })
 
-    expect(await screen.findByRole("list", { name: "LLM providers" })).toBeInTheDocument()
+    expect(await screen.findByText("No LLM connections yet")).toBeInTheDocument()
     expect(screen.queryByRole("tab", { name: "Profile" })).not.toBeInTheDocument()
   })
 
   it("keeps model prices and the budget on their own tab", async () => {
     mockApi({
-      "GET /api/settings/api-keys": noKeys,
+      "GET /api/settings/api-keys": withAnthropic,
+      "GET /api/settings/api-keys/anthropic/status": { status: "active" },
       "GET /api/settings/model-prices": {
         prices: [{ id: "p1", model: "openai/my-proxy", price: { input: 1.5, output: 6 }, updatedAt: "2026-10-20T00:00:00.000Z" }],
         models: [],
@@ -71,54 +99,100 @@ describe("LLM Connections page", () => {
     })
     renderWithProviders(<App />, { route: "/llm-connections" })
 
-    expect(await screen.findByRole("list", { name: "LLM providers" })).toBeInTheDocument()
+    expect(await screen.findByRole("table", { name: "LLM providers" })).toBeInTheDocument()
     expect(screen.queryByRole("table", { name: "Model prices" })).not.toBeInTheDocument()
 
     await userEvent.click(screen.getByRole("tab", { name: "Prices and budget" }))
 
     expect(await screen.findByRole("table", { name: "Model prices" })).toBeInTheDocument()
-    expect(screen.queryByRole("list", { name: "LLM providers" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("table", { name: "LLM providers" })).not.toBeInTheDocument()
   })
 
-  it("shows every provider, connected or not, and what its reviews use", async () => {
+  it("lists only connected providers and says which use the server's key", async () => {
+    const fetchSpy = mockApi({
+      "GET /api/settings/api-keys": withAnthropic,
+      "GET /api/settings/api-keys/anthropic/status": { status: "active" },
+    })
+    renderWithProviders(<App />, { route: "/llm-connections" })
+
+    await screen.findByRole("table", { name: "LLM providers" })
+    expect(providers()).toEqual(["Anthropic"])
+    expect(await within(row("Anthropic")).findByText("Active")).toBeInTheDocument()
+    expect(within(row("Anthropic")).getByText(/Reviews with Anthropic models use this connection/)).toBeInTheDocument()
+    expect(screen.getByText("Reviews with OpenAI use the server's key.")).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Add connection" })).toBeInTheDocument()
+    expect(screen.getByText("1 of 4 providers connected")).toBeInTheDocument()
+    // Only the stored key is checked with its provider.
+    expect(fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/status"))).toHaveLength(1)
+  })
+
+  it("shows an empty state with Add connection when nothing is connected", async () => {
     const fetchSpy = mockApi({ "GET /api/settings/api-keys": noKeys })
     renderWithProviders(<App />, { route: "/llm-connections" })
 
-    const list = await screen.findByRole("list", { name: "LLM providers" })
-    expect(within(list).getAllByRole("listitem").map((item) => item.getAttribute("aria-label"))).toEqual([
-      "Anthropic",
-      "OpenAI",
-      "Google",
-      "Ollama",
-    ])
-    expect(within(card("Anthropic")).getByText("Not connected")).toBeInTheDocument()
-    expect(within(card("Anthropic")).getByRole("button", { name: "Connect" })).toBeEnabled()
-    expect(within(card("OpenAI")).getByText("Server key")).toBeInTheDocument()
-    expect(within(card("OpenAI")).getByText(/Reviews use the server's OpenAI key/)).toBeInTheDocument()
-    expect(within(card("OpenAI")).getByRole("button", { name: "Use my own key" })).toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: /Actions for/ })).not.toBeInTheDocument()
+    expect(await screen.findByText("No LLM connections yet")).toBeInTheDocument()
+    expect(screen.queryByRole("table", { name: "LLM providers" })).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Add connection" })).toBeInTheDocument()
+    expect(screen.getByText("Reviews with OpenAI use the server's key.")).toBeInTheDocument()
     expect(screen.getByText("0 of 4 providers connected")).toBeInTheDocument()
     // Nothing is stored, so there is nothing to check with a provider.
     expect(fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/status"))).toHaveLength(0)
   })
 
-  it("connects the provider of the card it was opened from", async () => {
+  it("offers only providers with nothing stored, and no button once all are", async () => {
+    const allStored = {
+      keys: noKeys.keys.map((key) => ({ ...key, stored: true, last4: "1234", updatedAt: "2026-10-01T00:00:00.000Z" })),
+    }
+    let keys: { keys: object[] } = withAnthropic
+    mockApi({
+      "GET /api/settings/api-keys": () => jsonResponse(200, keys),
+      "GET /api/settings/api-keys/anthropic/status": { status: "active" },
+    })
+    renderWithProviders(<App />, { route: "/llm-connections" })
+
+    await addConnection("OpenAI")
+    await userEvent.click(screen.getByRole("combobox", { name: "Provider" }))
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      "OpenAI" + "Replaces the server's key",
+      "Google",
+      "Ollama",
+    ])
+    await userEvent.keyboard("{Escape}")
+    await userEvent.keyboard("{Escape}")
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+
+    keys = allStored
+    act(() => {
+      focusManager.setFocused(false)
+      focusManager.setFocused(true)
+    })
+    focusManager.setFocused(undefined)
+    await waitFor(() => expect(providers()).toHaveLength(4))
+    expect(screen.queryByRole("button", { name: "Add connection" })).not.toBeInTheDocument()
+  })
+
+  it("offers no Add connection to members", async () => {
+    mockApi({ ...memberRoutes, "GET /api/settings/api-keys": noKeys })
+    renderWithProviders(<App />, { route: "/llm-connections" })
+
+    expect(await screen.findByText(/A workspace admin adds provider credentials/)).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Add connection" })).not.toBeInTheDocument()
+  })
+
+  it("connects the provider picked in the Add connection sheet", async () => {
     let keys: { keys: object[] } = noKeys
     const fetchSpy = mockApi({
       "GET /api/settings/api-keys": () => jsonResponse(200, keys),
       "GET /api/settings/api-keys/anthropic/status": { status: "active" },
       "PUT /api/settings/api-keys/anthropic": () => {
-        keys = { keys: [storedAnthropic, ...noKeys.keys.slice(1)] }
+        keys = withAnthropic
         return jsonResponse(200, { key: storedAnthropic })
       },
     })
     renderWithProviders(<App />, { route: "/llm-connections" })
 
-    await screen.findByRole("list", { name: "LLM providers" })
-    await userEvent.click(within(card("Anthropic")).getByRole("button", { name: "Connect" }))
-    const sheet = await screen.findByRole("dialog")
-    expect(within(sheet).getByRole("heading", { name: "Connect Anthropic" })).toBeInTheDocument()
-    expect(within(sheet).queryByRole("combobox", { name: "Provider" })).not.toBeInTheDocument()
+    const sheet = await addConnection("Anthropic")
+    expect(within(sheet).getByRole("heading", { name: "Add connection" })).toBeInTheDocument()
     expect(within(sheet).getByRole("link", { name: "console.anthropic.com" })).toHaveAttribute(
       "href",
       "https://console.anthropic.com",
@@ -127,8 +201,8 @@ describe("LLM Connections page", () => {
     await userEvent.click(within(sheet).getByRole("button", { name: "Check and save" }))
 
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
-    expect(await within(card("Anthropic")).findByText("••••1234")).toBeInTheDocument()
-    expect(await within(card("Anthropic")).findByText("Active")).toBeInTheDocument()
+    expect(await within(row("Anthropic")).findByText("••••1234")).toBeInTheDocument()
+    expect(await within(row("Anthropic")).findByText("Active")).toBeInTheDocument()
     expect(screen.getByText("1 of 4 providers connected")).toBeInTheDocument()
     expect(bodyOf(calls(fetchSpy, "PUT", "/api/settings/api-keys/anthropic")[0]![1])).toEqual({
       apiKey: "sk-ant-secret-1234",
@@ -151,9 +225,7 @@ describe("LLM Connections page", () => {
     })
     renderWithProviders(<App />, { route: "/llm-connections" })
 
-    await screen.findByRole("list", { name: "LLM providers" })
-    await userEvent.click(within(card("Ollama")).getByRole("button", { name: "Connect" }))
-    const sheet = await screen.findByRole("dialog")
+    const sheet = await addConnection("Ollama")
 
     expect(within(sheet).getByLabelText("API base URL")).toHaveValue("http://host.docker.internal:11434/v1")
     expect(within(sheet).getByLabelText("Ollama API key (optional)")).toHaveValue("")
@@ -172,9 +244,7 @@ describe("LLM Connections page", () => {
     })
     renderWithProviders(<App />, { route: "/llm-connections" })
 
-    await screen.findByRole("list", { name: "LLM providers" })
-    await userEvent.click(within(card("Anthropic")).getByRole("button", { name: "Connect" }))
-    const sheet = await screen.findByRole("dialog")
+    const sheet = await addConnection("Anthropic")
     expect(within(sheet).queryByRole("switch", { name: "Use custom host" })).not.toBeInTheDocument()
     await userEvent.click(within(sheet).getByRole("button", { name: "Advanced" }))
     await userEvent.click(within(sheet).getByRole("switch", { name: "Use custom host" }))
@@ -197,9 +267,7 @@ describe("LLM Connections page", () => {
     })
     renderWithProviders(<App />, { route: "/llm-connections" })
 
-    await screen.findByRole("list", { name: "LLM providers" })
-    await userEvent.click(within(card("Anthropic")).getByRole("button", { name: "Connect" }))
-    const sheet = await screen.findByRole("dialog")
+    const sheet = await addConnection("Anthropic")
     await userEvent.type(within(sheet).getByLabelText("Anthropic API key"), "sk-ant-invalid")
     await userEvent.click(within(sheet).getByRole("button", { name: "Check and save" }))
 
@@ -222,7 +290,7 @@ describe("LLM Connections page", () => {
     expect(await screen.findByText("Key rejected")).toBeInTheDocument()
     expect(calls(fetchSpy, "GET", "/api/settings/api-keys/anthropic/status")).toHaveLength(1)
     expect(calls(fetchSpy, "GET", "/api/settings/api-keys/openai/status")).toHaveLength(0)
-    const anthropic = card("Anthropic")
+    const anthropic = row("Anthropic")
     expect(within(anthropic).getByText("••••1234")).toBeInTheDocument()
     expect(within(anthropic).getByText("Official API")).toBeInTheDocument()
     expect(within(anthropic).getByText(/The provider rejected the stored key/)).toBeInTheDocument()
@@ -239,7 +307,7 @@ describe("LLM Connections page", () => {
     await waitFor(() =>
       expect(calls(fetchSpy, "GET", "/api/settings/api-keys/anthropic/status")).toHaveLength(2),
     )
-    expect(await within(card("Anthropic")).findByText("Active")).toBeInTheDocument()
+    expect(await within(row("Anthropic")).findByText("Active")).toBeInTheDocument()
     expect(screen.getByText("1 of 4 providers connected")).toBeInTheDocument()
   })
 
@@ -252,8 +320,8 @@ describe("LLM Connections page", () => {
     })
     renderWithProviders(<App />, { route: "/llm-connections" })
 
-    await screen.findByRole("list", { name: "LLM providers" })
-    const anthropic = card("Anthropic")
+    await screen.findByRole("table", { name: "LLM providers" })
+    const anthropic = row("Anthropic")
     expect(within(anthropic).getByText("Unreadable")).toBeInTheDocument()
     expect(within(anthropic).getByText("Re-enter key")).toBeInTheDocument()
     expect(calls(fetchSpy, "GET", "/api/settings/api-keys/anthropic/status")).toHaveLength(0)
@@ -277,7 +345,7 @@ describe("LLM Connections page", () => {
     await waitFor(() => expect(calls(fetchSpy, "DELETE", "/api/settings/api-keys/anthropic")).toHaveLength(1))
   })
 
-  it("points a provider the privacy policy blocks to the policy instead of connecting it", async () => {
+  it("cannot add a provider the privacy policy blocks", async () => {
     mockApi({
       "GET /api/settings/api-keys": {
         keys: noKeys.keys.map((key) => ({ ...key, blocked: key.provider === "google" })),
@@ -285,11 +353,19 @@ describe("LLM Connections page", () => {
     })
     renderWithProviders(<App />, { route: "/llm-connections" })
 
-    await screen.findByRole("list", { name: "LLM providers" })
-    const google = card("Google")
-    expect(within(google).getByText("Blocked by policy")).toBeInTheDocument()
-    expect(within(google).getByRole("button", { name: "Connect" })).toBeDisabled()
-    expect(within(google).getByRole("link", { name: "Review policy" })).toHaveAttribute("href", "/privacy")
+    await userEvent.click(await screen.findByRole("button", { name: "Add connection" }))
+    await userEvent.click(within(await screen.findByRole("dialog")).getByRole("combobox", { name: "Provider" }))
+    expect(await screen.findByRole("option", { name: /^Google/ })).toHaveAttribute("aria-disabled", "true")
+    expect(screen.getByRole("option", { name: /^Google/ })).toHaveTextContent("Blocked by policy")
+  })
+
+  it("points a stored key the privacy policy blocks to the policy", async () => {
+    mockApi({ "GET /api/settings/api-keys": { keys: [{ ...storedAnthropic, blocked: true }, ...noKeys.keys.slice(1)] } })
+    renderWithProviders(<App />, { route: "/llm-connections" })
+
+    await screen.findByRole("table", { name: "LLM providers" })
+    expect(within(row("Anthropic")).getByText("Blocked by policy")).toBeInTheDocument()
+    expect(within(row("Anthropic")).getByRole("link", { name: "Review policy" })).toHaveAttribute("href", "/privacy")
   })
 
   it("removes a stored key after confirming", async () => {
@@ -316,11 +392,11 @@ describe("LLM Connections page", () => {
     renderWithProviders(<App />, { route: "/llm-connections" })
 
     expect(await screen.findByText("Couldn't verify")).toBeInTheDocument()
-    // Counted in the header, so its card is marked too.
+    // Counted in the header, so its row is marked too.
     expect(screen.getByText("1 of 4 providers connected · 1 needs attention")).toBeInTheDocument()
-    expect(card("Anthropic")).toHaveAttribute("data-attention", "unverified")
-    expect(within(card("Anthropic")).getByText("checked just now")).toBeInTheDocument()
-    await userEvent.click(within(card("Anthropic")).getByRole("button", { name: "Check again" }))
+    expect(row("Anthropic")).toHaveAttribute("data-attention", "unverified")
+    expect(within(row("Anthropic")).getByText("checked just now")).toBeInTheDocument()
+    await userEvent.click(within(row("Anthropic")).getByRole("button", { name: "Check again" }))
     await waitFor(() =>
       expect(calls(fetchSpy, "GET", "/api/settings/api-keys/anthropic/status")).toHaveLength(2),
     )
@@ -331,26 +407,26 @@ describe("LLM Connections page", () => {
     )
   })
 
-  it("keeps a card's last result and its fix while the check runs again", async () => {
+  it("keeps a row's last result and its fix while the check runs again", async () => {
     let checks = 0
     const fetchSpy = mockApi({
       "GET /api/settings/api-keys": { keys: [storedAnthropic, ...noKeys.keys.slice(1)] },
-      // The second check never answers, so the card is caught mid-run.
+      // The second check never answers, so the row is caught mid-run.
       "GET /api/settings/api-keys/anthropic/status": () =>
         ++checks === 1 ? jsonResponse(200, { status: "revoked" }) : (new Promise(() => {}) as unknown as Response),
     })
     renderWithProviders(<App />, { route: "/llm-connections" })
 
-    await screen.findByRole("list", { name: "LLM providers" })
-    expect(await within(card("Anthropic")).findByText("Key rejected")).toBeInTheDocument()
+    await screen.findByRole("table", { name: "LLM providers" })
+    expect(await within(row("Anthropic")).findByText("Key rejected")).toBeInTheDocument()
     await openFromMenu("Anthropic", "Check again")
     await waitFor(() =>
       expect(calls(fetchSpy, "GET", "/api/settings/api-keys/anthropic/status")).toHaveLength(2),
     )
 
-    expect(within(card("Anthropic")).getByText("Key rejected")).toBeInTheDocument()
-    expect(within(card("Anthropic")).getByRole("button", { name: "Replace key" })).toBeInTheDocument()
-    expect(card("Anthropic")).toHaveAttribute("data-attention", "rejected")
+    expect(within(row("Anthropic")).getByText("Key rejected")).toBeInTheDocument()
+    expect(within(row("Anthropic")).getByRole("button", { name: "Replace key" })).toBeInTheDocument()
+    expect(row("Anthropic")).toHaveAttribute("data-attention", "rejected")
   })
 
   it("offers to connect again once a key blocked by its check is removed", async () => {
@@ -365,19 +441,20 @@ describe("LLM Connections page", () => {
     })
     renderWithProviders(<App />, { route: "/llm-connections" })
 
-    await screen.findByRole("list", { name: "LLM providers" })
-    expect(await within(card("Anthropic")).findByText("Blocked by policy")).toBeInTheDocument()
+    await screen.findByRole("table", { name: "LLM providers" })
+    expect(await within(row("Anthropic")).findByText("Blocked by policy")).toBeInTheDocument()
     await openFromMenu("Anthropic", "Remove")
     await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Remove connection" }))
 
     // The check no longer runs once the key is gone, but its last result stays
-    // cached; it must not keep the card blocked.
-    expect(await within(card("Anthropic")).findByText("Not connected")).toBeInTheDocument()
-    expect(within(card("Anthropic")).queryByText("Blocked by policy")).not.toBeInTheDocument()
-    expect(within(card("Anthropic")).getByRole("button", { name: "Connect" })).toBeEnabled()
+    // cached; it must not keep the provider blocked in the Add connection sheet.
+    expect(await screen.findByText("No LLM connections yet")).toBeInTheDocument()
+    await userEvent.click(screen.getByRole("button", { name: "Add connection" }))
+    await userEvent.click(within(await screen.findByRole("dialog")).getByRole("combobox", { name: "Provider" }))
+    expect(await screen.findByRole("option", { name: /^Anthropic/ })).not.toHaveAttribute("aria-disabled", "true")
   })
 
-  it("keeps the cards when refreshing the list fails", async () => {
+  it("keeps the rows when refreshing the list fails", async () => {
     let failing = false
     mockApi({
       "GET /api/settings/api-keys": () =>
@@ -397,7 +474,7 @@ describe("LLM Connections page", () => {
     // Give the failed refetch time to land before checking nothing changed.
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(screen.queryByText("Could not load your connections.")).not.toBeInTheDocument()
-    expect(screen.getByRole("list", { name: "LLM providers" })).toBeInTheDocument()
+    expect(screen.getByRole("table", { name: "LLM providers" })).toBeInTheDocument()
   })
 
   it("closes the details of a key removed elsewhere and leaves them closed after reconnecting", async () => {
@@ -414,8 +491,8 @@ describe("LLM Connections page", () => {
     })
     renderWithProviders(<App />, { route: "/llm-connections" })
 
-    await screen.findByRole("list", { name: "LLM providers" })
-    await userEvent.click(await within(card("Anthropic")).findByRole("button", { name: "Details" }))
+    await screen.findByRole("table", { name: "LLM providers" })
+    await userEvent.click(await within(row("Anthropic")).findByRole("button", { name: "Details" }))
     expect(await screen.findByRole("dialog", { name: "Anthropic connection" })).toBeInTheDocument()
 
     // Removed in another tab; coming back to this one refetches the list.
@@ -427,99 +504,70 @@ describe("LLM Connections page", () => {
     focusManager.setFocused(undefined)
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
 
-    await userEvent.click(within(card("Anthropic")).getByRole("button", { name: "Connect" }))
-    const sheet = await screen.findByRole("dialog")
+    const sheet = await addConnection("Anthropic")
     await userEvent.type(within(sheet).getByLabelText("Anthropic API key"), "sk-ant-secret-1234")
     await userEvent.click(within(sheet).getByRole("button", { name: "Check and save" }))
 
-    expect(await within(card("Anthropic")).findByText("••••1234")).toBeInTheDocument()
+    expect(await within(row("Anthropic")).findByText("••••1234")).toBeInTheDocument()
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     expect(screen.queryByRole("dialog", { name: "Anthropic connection" })).not.toBeInTheDocument()
   })
 
-  describe("reordering", () => {
-    function providers() {
-      return within(screen.getByRole("list", { name: "LLM providers" }))
-        .getAllByRole("listitem")
-        .map((item) => item.getAttribute("aria-label"))
+  describe("sorting", () => {
+    const keys = {
+      keys: [
+        storedAnthropic,
+        { ...noKeys.keys[1], stored: true, last4: "5678", updatedAt: "2026-09-01T00:00:00.000Z" },
+        { ...noKeys.keys[2], stored: true, last4: "9999", updatedAt: "2026-11-01T00:00:00.000Z" },
+        noKeys.keys[3],
+      ],
+    }
+    const routes = {
+      "GET /api/settings/api-keys": keys,
+      "GET /api/settings/api-keys/anthropic/status": { status: "revoked" },
+      "GET /api/settings/api-keys/openai/status": { status: "active" },
+      "GET /api/settings/api-keys/google/status": { status: "unreachable" },
     }
 
-    // Same layout stand-in as the forge reordering tests: jsdom lays nothing
-    // out, so each card gets a box in a row by its place in the list.
-    beforeEach(() => {
-      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
-        const item = this.closest("li")
-        const index = item ? Array.from(item.parentElement!.children).indexOf(item) : -1
-        const left = index < 0 ? 0 : index * 300
-        return { x: left, y: 0, left, top: 0, right: left + 280, bottom: 200, width: 280, height: 200, toJSON() {} } as DOMRect
-      })
-    })
-    afterEach(() => {
-      vi.restoreAllMocks()
-    })
-
-    async function moveRight(provider: string) {
-      screen.getByRole("button", { name: `Reorder ${provider}` }).focus()
-      await userEvent.keyboard(" ")
-      await userEvent.keyboard("{ArrowRight}")
-      await userEvent.keyboard(" ")
-    }
-
-    it("saves a card moved with the keyboard, without checking the connections again", async () => {
-      let saved: unknown
-      let finish: (response: Response) => void = () => {}
-      const fetchSpy = mockApi({
-        "GET /api/settings/api-keys": { keys: [storedAnthropic, ...noKeys.keys.slice(1)] },
-        "GET /api/settings/api-keys/anthropic/status": { status: "active" },
-        "PUT /api/settings/api-keys/order": (init?: RequestInit) => {
-          saved = bodyOf(init)
-          // Held open so the test can look before the server answers.
-          return new Promise<Response>((resolve) => {
-            finish = resolve
-          }) as unknown as Response
-        },
-      })
+    it("keeps the saved order until a column is sorted", async () => {
+      mockApi(routes)
       renderWithProviders(<App />, { route: "/llm-connections" })
-      await screen.findByRole("list", { name: "LLM providers" })
-      expect(screen.getByText("Drag cards by their handle to reorder them.")).toBeInTheDocument()
-      await within(card("Anthropic")).findByText("Active")
+      await screen.findByRole("table", { name: "LLM providers" })
+      await within(row("Anthropic")).findByText("Key rejected")
+      await within(row("OpenAI")).findByText("Active")
+      await within(row("Google")).findByText("Couldn't verify")
+      expect(providers()).toEqual(["Anthropic", "OpenAI", "Google"])
 
-      await moveRight("Anthropic")
+      // Usable first, then problems.
+      await userEvent.click(screen.getByRole("button", { name: "Status" }))
+      expect(providers()).toEqual(["OpenAI", "Google", "Anthropic"])
 
-      await waitFor(() => expect(saved).toEqual({ providers: ["openai", "anthropic", "google", "ollama"] }))
-      // Moved before the server answers.
-      expect(providers()).toEqual(["OpenAI", "Anthropic", "Google", "Ollama"])
-      finish(new Response(null, { status: 204 }))
-      await waitFor(() => expect(calls(fetchSpy, "GET", "/api/settings/api-keys")).toHaveLength(2))
-      expect(calls(fetchSpy, "GET", "/api/settings/api-keys/anthropic/status")).toHaveLength(1)
+      await userEvent.click(screen.getByRole("button", { name: "Updated" }))
+      expect(providers()).toEqual(["OpenAI", "Anthropic", "Google"])
+      await userEvent.click(screen.getByRole("button", { name: "Updated" }))
+      expect(providers()).toEqual(["Google", "Anthropic", "OpenAI"])
+
+      // A third click goes back to the saved order.
+      await userEvent.click(screen.getByRole("button", { name: "Updated" }))
+      expect(providers()).toEqual(["Anthropic", "OpenAI", "Google"])
     })
 
-    it("puts the cards back when the order cannot be saved", async () => {
-      mockApi({
-        "GET /api/settings/api-keys": noKeys,
-        "PUT /api/settings/api-keys/order": () => jsonResponse(500, { message: "boom" }),
-      })
+    it("stacks providers on phones and sorts with a select", async () => {
+      setViewportWidth(375)
+      mockApi(routes)
       renderWithProviders(<App />, { route: "/llm-connections" })
-      await screen.findByRole("list", { name: "LLM providers" })
 
-      await moveRight("Anthropic")
+      const list = await screen.findByRole("list", { name: "LLM providers" })
+      expect(screen.queryByRole("table", { name: "LLM providers" })).not.toBeInTheDocument()
+      const labels = () => within(list).getAllByRole("listitem").map((item) => item.getAttribute("aria-label"))
+      expect(labels()).toEqual(["Anthropic", "OpenAI", "Google"])
+      expect(
+        await within(screen.getByRole("listitem", { name: "Anthropic" })).findByRole("button", { name: "Replace key" }),
+      ).toBeInTheDocument()
 
-      expect(await screen.findByText("Could not save the new order")).toBeInTheDocument()
-      await waitFor(() => expect(providers()).toEqual(["Anthropic", "OpenAI", "Google", "Ollama"]))
-    })
-
-    it("offers no handle to members", async () => {
-      const asMember = testWorkspaces.map((workspace) => ({ ...workspace, role: "member" }))
-      mockApi({
-        "GET /api/auth/me": { user: testUser, workspaces: asMember },
-        "GET /api/workspaces": { workspaces: asMember },
-        "GET /api/settings/api-keys": noKeys,
-      })
-      renderWithProviders(<App />, { route: "/llm-connections" })
-      await screen.findByRole("list", { name: "LLM providers" })
-
-      expect(screen.queryByRole("button", { name: /^Reorder/ })).not.toBeInTheDocument()
-      expect(screen.queryByText("Drag cards by their handle to reorder them.")).not.toBeInTheDocument()
+      await userEvent.click(screen.getByRole("combobox", { name: "Sort by" }))
+      await userEvent.click(await screen.findByRole("option", { name: "Provider" }))
+      expect(labels()).toEqual(["Anthropic", "Google", "OpenAI"])
     })
   })
 
@@ -533,8 +581,8 @@ describe("LLM Connections page", () => {
     })
 
     async function openTest() {
-      await screen.findByRole("list", { name: "LLM providers" })
-      await userEvent.click(within(card("Anthropic")).getByRole("button", { name: "Details" }))
+      await screen.findByRole("table", { name: "LLM providers" })
+      await userEvent.click(within(row("Anthropic")).getByRole("button", { name: "Details" }))
       return screen.findByRole("dialog")
     }
 

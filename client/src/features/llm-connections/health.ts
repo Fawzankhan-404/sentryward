@@ -26,6 +26,20 @@ export function connectionState(key: ApiKey, status: LlmConnectionStatus | undef
   return status === "active" ? "active" : "checking"
 }
 
+// The Status column's ascending order: usable connections first, then ones
+// with nothing stored, then problems; a check still running sorts last, like
+// the forge connections table.
+export const STATE_RANK: Record<ConnectionState, number> = {
+  active: 0,
+  server: 1,
+  none: 2,
+  unverified: 3,
+  rejected: 4,
+  unreadable: 5,
+  blocked: 6,
+  checking: 7,
+}
+
 // Stored keys the server would actually call, so the only ones worth a status
 // check: an unreadable key has nothing to send, and a blocked one is never
 // called (its flag alone already shows the problem).

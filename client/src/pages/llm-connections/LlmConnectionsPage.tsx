@@ -5,7 +5,7 @@ import { PageShell } from "@/components/PageShell"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useApiKeys, useApiKeyStatuses } from "@/features/llm-connections/api"
 import { isCheckable, summarize } from "@/features/llm-connections/health"
-import { LlmConnectionsGrid } from "@/features/llm-connections/LlmConnectionsGrid"
+import { LlmConnectionsTable } from "@/features/llm-connections/LlmConnectionsTable"
 import { BudgetCard } from "@/features/budget/BudgetCard"
 import { ModelPricesCard } from "@/features/model-prices/ModelPricesCard"
 
@@ -18,8 +18,8 @@ const TABS: readonly string[] = TAB_ITEMS.map((item) => item.value)
 
 const EMPTY: never[] = []
 
-// Reads the cards' status checks from the cache without starting any, like
-// the sidebar's warning dot, so the header and the cards always agree.
+// Reads the rows' status checks from the cache without starting any, like
+// the sidebar's warning dot, so the header and the rows always agree.
 function useHealthSummary() {
   const keys = useApiKeys().data?.keys ?? EMPTY
   const statuses = useApiKeyStatuses(keys.filter(isCheckable), { live: false })
@@ -53,7 +53,7 @@ export function LlmConnectionsPage() {
           ))}
         </TabsList>
         <TabsContent value="connections">
-          <LlmConnectionsGrid />
+          <LlmConnectionsTable />
         </TabsContent>
         <TabsContent value="prices" className="flex flex-col gap-4">
           {/* Above the prices: a budget can only be switched on once every
