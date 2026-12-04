@@ -67,6 +67,11 @@ describe("Overview expansion", () => {
     expectAllExpanded(false)
   })
 
+  it("reads the changed-files count as singular for a one-file review", async () => {
+    await openOverview()
+    expect(screen.getByText("· 1 file")).toBeInTheDocument()
+  })
+
   it("expands and collapses every section, including after individual changes", async () => {
     await openOverview()
     await userEvent.click(globalButton("Expand all"))
