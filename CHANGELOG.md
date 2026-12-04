@@ -815,6 +815,12 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
 - The Display preview switches to the view a changed setting shows up in (#239)
   and highlights only what the change did: what it takes out is marked first,
   then what it adds.
+- Bulk actions on the Repositories tab: select rows (or a whole page from the
+  header) to enable reviews, disable reviews or remove them in one go, with a
+  confirmation before removing. Backed by a new admin-only
+  `POST /api/repos/bulk` (`{ action, ids }`, up to 100 ids) that changes
+  nothing unless every repository belongs to the workspace, commits the
+  database changes together, and reports a refused webhook per repository.
 
 ### Upgrade notes
 
@@ -957,6 +963,26 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
 - Pushing a release tag now publishes the GitHub release automatically from
   the tag's changelog section, after the multi-arch image is pushed to GHCR.
   Stable tags are marked Latest; pre-release tags are marked as pre-releases.
+- The Repositories tab is now a table with sortable columns (repository,
+  account, last review, settings, reviews) and pages of 10 to 100 rows, with
+  a stacked layout and a sort select on phones. Sorting replaces dragging
+  cards: with no column sorted, rows keep the saved order. A repository with
+  reviews off is dimmed and marked "Reviews off", its Global/Custom settings
+  link to its configuration, and a connection's status only shows on its
+  repositories when it needs attention. A failed load offers a retry.
+- The Installation tab is now Connections and comes after Repositories;
+  `?tab=installation` links still open it, and forge sign-in returns land on
+  `?tab=connections`. Connections are shown as a sortable table (account,
+  status, repositories, added) in place of draggable cards, stacked on phones;
+  the repository count links to the Repositories tab filtered to that account,
+  Details lives in the row menu, and search and filters appear once there are
+  more than five connections.
+- Adding a connection picks Cloud or Self-hosted from two labelled option
+  cards that say what each means; where OAuth is offered, the access token
+  form sits behind "Use an access token instead".
+- Workspace members no longer see Add, Remove, Reconnect, bulk selection or
+  working review switches on the Repositories page; the server already
+  refused these.
 
 ### Deprecated
 

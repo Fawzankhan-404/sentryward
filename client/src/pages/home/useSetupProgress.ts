@@ -79,7 +79,7 @@ export function useSetupProgress() {
       title: "Connect GitHub or GitLab",
       text: "Connect a Git provider so Sentryward can review your pull requests.",
       done: forgeDone,
-      action: { label: "Connect a provider", to: "/repositories?tab=installation" },
+      action: { label: "Connect a provider", to: "/repositories?tab=connections" },
     },
     {
       id: "repo",

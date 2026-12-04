@@ -226,7 +226,7 @@ export async function githubInstall(req: Request, res: Response) {
 }
 
 function backToClient(res: Response, params: Record<string, string>) {
-  res.redirect(`${env.CLIENT_ORIGIN}/repositories?${new URLSearchParams({ tab: "installation", ...params })}`);
+  res.redirect(`${env.CLIENT_ORIGIN}/repositories?${new URLSearchParams({ tab: "connections", ...params })}`);
 }
 
 // The browser lands here from GitHub, so every outcome is a redirect back to

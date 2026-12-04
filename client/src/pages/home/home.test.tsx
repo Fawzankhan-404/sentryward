@@ -111,7 +111,7 @@ async function nextStep() {
 
 describe("Home page", () => {
   it.each([
-    { name: "no connection", setup: { connections: [] }, title: "Connect GitHub or GitLab", button: "Connect a provider", href: "/repositories?tab=installation" },
+    { name: "no connection", setup: { connections: [] }, title: "Connect GitHub or GitLab", button: "Connect a provider", href: "/repositories?tab=connections" },
     { name: "no enabled repository", setup: { repos: [repo(false)] }, title: "Enable a repository", button: "Add repositories", href: "/repositories" },
     { name: "no LLM connection", setup: { keys: [], keyStatuses: {} }, title: "Connect an LLM provider", button: "Add an LLM connection", href: "/llm-connections" },
   ])("puts the primary button on the next step for $name", async ({ setup, title, button, href }) => {

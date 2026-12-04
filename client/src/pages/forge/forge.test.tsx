@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { App } from "@/App"
 import { jsonResponse, renderWithProviders } from "@/test/renderWithProviders"
 import { mockApi, testUser, testWorkspaces } from "@/test/apiRoutes"
 import { PROVIDER_IDS, PROVIDERS } from "@/features/forge/providers"
+import { setViewportWidth } from "@/test/viewport"
 
 const gitlabConnection = {
   id: "c1",
@@ -22,19 +23,23 @@ async function openAddConnection() {
   await userEvent.click(await screen.findByRole("button", { name: "Add connection" }))
 }
 
-// Each connection card is a list item named after its account.
+// Each connection is a table row named after its account.
 function card(account: string) {
-  return within(screen.getByRole("list", { name: "Connections" })).getByRole("listitem", { name: account })
+  return within(screen.getByRole("table", { name: "Connections" })).getByRole("row", { name: account })
 }
 
 async function findCard(account: string) {
-  return within(await screen.findByRole("list", { name: "Connections" })).findByRole("listitem", { name: account })
+  return within(await screen.findByRole("table", { name: "Connections" })).findByRole("row", { name: account })
 }
 
+// Every row but the header.
 const accounts = () =>
-  within(screen.getByRole("list", { name: "Connections" }))
-    .queryAllByRole("listitem")
-    .map((item) => item.getAttribute("aria-label"))
+  within(screen.getByRole("table", { name: "Connections" }))
+    .queryAllByRole("row")
+    .slice(1)
+    .map((row) => row.getAttribute("aria-label"))
+    // The "no matches" row has no name.
+    .filter(Boolean)
 
 async function chooseFilter(label: string, option: string) {
   await userEvent.click(screen.getByRole("button", { name: "Filters" }))
@@ -57,16 +62,32 @@ async function chooseProvider(label: string) {
   await userEvent.click(screen.getByRole("option", { name: label }))
 }
 
+async function chooseHosting(label: string) {
+  await userEvent.click(screen.getByRole("radio", { name: label }))
+}
+
+const asMember = testWorkspaces.map((workspace) => ({ ...workspace, role: "member" }))
+const memberRoutes = {
+  "GET /api/auth/me": { user: testUser, workspaces: asMember },
+  "GET /api/workspaces": { workspaces: asMember },
+}
+
 describe("Connections page", () => {
   it("offers one Add connection button when nothing is connected", async () => {
     mockApi({ "GET /api/connections": { connections: [], availableApps: ["github"] } })
-    renderWithProviders(<App />, { route: "/repositories?tab=installation" })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections" })
 
     expect(await screen.findByText("No connections yet")).toBeInTheDocument()
     await openAddConnection()
 
     expect(screen.getByRole("combobox", { name: "Provider" })).toHaveTextContent("GitHub")
-    expect(screen.getByRole("checkbox", { name: "Self-hosted" })).not.toBeChecked()
+    expect(screen.getByRole("radiogroup", { name: "Hosting" })).toBeInTheDocument()
+    expect(screen.getByRole("radio", { name: "GitHub.com" })).toBeChecked()
+    expect(screen.getByRole("radio", { name: "Self-hosted" })).not.toBeChecked()
+    // Each card says what it means.
+    expect(screen.getByRole("radio", { name: "Self-hosted" })).toHaveAccessibleDescription(
+      "GitHub Enterprise Server on your own domain",
+    )
     expect(screen.getByRole("link", { name: "Install GitHub App" })).toHaveAttribute(
       "href",
       "/api/connections/github/install",
@@ -75,7 +96,7 @@ describe("Connections page", () => {
 
   it("offers every registered provider and its self-hosted option", async () => {
     mockApi({ "GET /api/connections": { connections: [], availableApps: ["github"] } })
-    renderWithProviders(<App />, { route: "/repositories?tab=installation" })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections" })
 
     await openAddConnection()
 
@@ -86,14 +107,15 @@ describe("Connections page", () => {
 
     for (const id of PROVIDER_IDS) {
       await chooseProvider(PROVIDERS[id].label)
-      const checkbox = screen.queryByRole("checkbox", { name: "Self-hosted" })
-      expect(Boolean(checkbox)).toBe(Boolean(PROVIDERS[id].hosting.selfHosted))
+      expect(screen.getByRole("combobox", { name: "Provider" })).toHaveTextContent(PROVIDERS[id].label)
+      const hosting = screen.queryByRole("radiogroup", { name: "Hosting" })
+      expect(Boolean(hosting)).toBe(Boolean(PROVIDERS[id].hosting.selfHosted))
     }
   })
 
   it("validates the GitLab form before calling the API", async () => {
     const fetchSpy = mockApi({ "GET /api/connections": { connections: [], availableApps: [] } })
-    renderWithProviders(<App />, { route: "/repositories?tab=installation" })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections" })
 
     await openAddConnection()
     expect(screen.getByText("The GitHub App is not configured on this server.")).toBeInTheDocument()
@@ -109,18 +131,24 @@ describe("Connections page", () => {
     mockApi({
       "GET /api/connections": { connections: [], availableApps: ["gitlab"], oauthHosts: { gitlab: "gitlab.acme.com" } },
     })
-    renderWithProviders(<App />, { route: "/repositories?tab=installation" })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections" })
 
     await openAddConnection()
     await chooseProvider("GitLab")
     expect(screen.queryByRole("link", { name: "Connect with GitLab" })).not.toBeInTheDocument()
 
-    await userEvent.click(screen.getByRole("checkbox", { name: "Self-hosted" }))
+    // Without OAuth the token form is the only way in.
+    expect(screen.getByLabelText("Access token")).toBeInTheDocument()
+
+    await chooseHosting("Self-hosted")
     expect(screen.getByRole("link", { name: "Connect with GitLab" })).toHaveAttribute(
       "href",
       "/api/connections/gitlab/oauth/start",
     )
     expect(screen.getByText(/Signs in on gitlab\.acme\.com/)).toBeInTheDocument()
+    // OAuth leads; the token form waits behind a link.
+    expect(screen.queryByLabelText("Access token")).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole("button", { name: "Use an access token instead" }))
     expect(screen.getByLabelText("Access token")).toBeInTheDocument()
   })
 
@@ -128,7 +156,7 @@ describe("Connections page", () => {
     mockApi({
       "GET /api/connections": { connections: [], availableApps: ["gitlab"], oauthHosts: { gitlab: "gitlab.com" } },
     })
-    const { unmount } = renderWithProviders(<App />, { route: "/repositories?tab=installation" })
+    const { unmount } = renderWithProviders(<App />, { route: "/repositories?tab=connections" })
 
     await openAddConnection()
     await chooseProvider("GitLab")
@@ -136,7 +164,7 @@ describe("Connections page", () => {
     unmount()
 
     mockApi({ "GET /api/connections": { connections: [], availableApps: [] } })
-    renderWithProviders(<App />, { route: "/repositories?tab=installation" })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections" })
     await openAddConnection()
     await chooseProvider("GitLab")
     expect(screen.queryByRole("link", { name: "Connect with GitLab" })).not.toBeInTheDocument()
@@ -148,11 +176,11 @@ describe("Connections page", () => {
       "POST /api/connections/gitlab": () =>
         jsonResponse(400, { message: "Validation failed", errors: { host: ["Enter a host such as gitlab.com"] } }),
     })
-    renderWithProviders(<App />, { route: "/repositories?tab=installation" })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections" })
 
     await openAddConnection()
     await chooseProvider("GitLab")
-    await userEvent.click(screen.getByRole("checkbox", { name: "Self-hosted" }))
+    await chooseHosting("Self-hosted")
     await userEvent.click(screen.getByRole("button", { name: "Connect GitLab" }))
     expect(await screen.findByText("Host is required")).toBeInTheDocument()
 
@@ -174,10 +202,10 @@ describe("Connections page", () => {
         })
       },
     })
-    renderWithProviders(<App />, { route: "/repositories?tab=installation" })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections" })
 
     await openAddConnection()
-    await userEvent.click(screen.getByRole("checkbox", { name: "Self-hosted" }))
+    await chooseHosting("Self-hosted")
     await userEvent.type(screen.getByLabelText("Host"), "ghe.acme.com")
     await userEvent.type(screen.getByLabelText("Access token"), "ghp_x")
     await userEvent.click(screen.getByRole("button", { name: "Connect GitHub" }))
@@ -194,7 +222,7 @@ describe("Connections page", () => {
       "GET /api/connections/c1/status": { status: "active" },
       "GET /api/connections/c2/status": { status: "revoked" },
     })
-    renderWithProviders(<App />, { route: "/repositories?tab=installation" })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections" })
 
     const active = await screen.findByTitle("The forge accepts the stored credentials")
     expect(active).toHaveTextContent("Active")
@@ -209,120 +237,101 @@ describe("Connections page", () => {
     expect(within(card("old")).getByText("1 repository")).toBeInTheDocument()
   })
 
-  it("links a card to its repositories", async () => {
+  it("links a connection's repository count to its repositories", async () => {
     mockApi({
       "GET /api/connections": { connections: [gitlabConnection], availableApps: [] },
       "GET /api/connections/c1/status": { status: "active" },
       "GET /api/repos": { repos: [addedRepo("r1", "team/web")] },
     })
-    renderWithProviders(<App />, { route: "/repositories?tab=installation" })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections" })
 
-    await screen.findByRole("list", { name: "Connections" })
-    await userEvent.click(within(card("dev")).getByRole("link", { name: "Manage repositories" }))
+    await screen.findByRole("table", { name: "Connections" })
+    await userEvent.click(within(card("dev")).getByRole("link", { name: "3 repositories" }))
 
     expect(await screen.findByRole("tab", { name: "Repositories", selected: true })).toBeInTheDocument()
     expect(await screen.findByRole("button", { name: "Remove Account filter" })).toBeInTheDocument()
   })
 
-  describe("reordering", () => {
-    const three = {
-      connections: [
-        { ...gitlabConnection, id: "c1", accountLogin: "bravo" },
-        { ...gitlabConnection, id: "c2", accountLogin: "alpha" },
-        { ...gitlabConnection, id: "c3", accountLogin: "charlie" },
-      ],
-      availableApps: [],
-    }
-    const statuses = {
+  it("keeps search and filters out of the way until there are more than five connections", async () => {
+    const many = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({ ...gitlabConnection, id: `c${index}`, accountLogin: `acct${index}` }))
+    mockApi({ "GET /api/connections": { connections: many(2), availableApps: [] } })
+    const { unmount } = renderWithProviders(<App />, { route: "/repositories?tab=connections" })
+    await findCard("acct1")
+    expect(screen.queryByRole("searchbox", { name: "Search connections" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Filters" })).not.toBeInTheDocument()
+    // Reordering is gone: the cards keep the saved order with no handles.
+    expect(screen.queryByRole("button", { name: /^Reorder/ })).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Add connection" })).toBeInTheDocument()
+    unmount()
+
+    mockApi({ "GET /api/connections": { connections: many(6), availableApps: [] } })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections" })
+    expect(await screen.findByRole("searchbox", { name: "Search connections" })).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Filters" })).toBeInTheDocument()
+  })
+
+  it("sorts connections by account and by status", async () => {
+    mockApi({
+      "GET /api/connections": {
+        connections: [
+          { ...gitlabConnection, id: "c1", accountLogin: "bravo" },
+          { ...gitlabConnection, id: "c2", accountLogin: "alpha" },
+          { ...gitlabConnection, id: "c3", accountLogin: "charlie" },
+        ],
+        availableApps: [],
+      },
       "GET /api/connections/c1/status": { status: "active" },
-      "GET /api/connections/c2/status": { status: "active" },
+      "GET /api/connections/c2/status": { status: "revoked" },
       "GET /api/connections/c3/status": { status: "active" },
-    }
-
-    // jsdom lays nothing out, so give each card a box in a row by its place in
-    // the list; the keyboard sensor moves toward the nearest box.
-    beforeEach(() => {
-      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
-        const item = this.closest("li")
-        const index = item ? Array.from(item.parentElement!.children).indexOf(item) : -1
-        const left = index < 0 ? 0 : index * 300
-        return { x: left, y: 0, left, top: 0, right: left + 280, bottom: 200, width: 280, height: 200, toJSON() {} } as DOMRect
-      })
     })
-    afterEach(() => {
-      vi.restoreAllMocks()
+    renderWithProviders(<App />, { route: "/repositories?tab=connections" })
+    await findCard("alpha")
+    // The saved order until a column is sorted.
+    expect(accounts()).toEqual(["bravo", "alpha", "charlie"])
+
+    await userEvent.click(screen.getByRole("button", { name: "Account" }))
+    expect(accounts()).toEqual(["alpha", "bravo", "charlie"])
+
+    await within(card("alpha")).findByText("Inactive")
+    await userEvent.click(screen.getByRole("button", { name: "Status" }))
+    // Healthy first, rejected credentials last.
+    expect(accounts()).toEqual(["bravo", "charlie", "alpha"])
+  })
+
+  it("stacks connections on phones", async () => {
+    setViewportWidth(375)
+    mockApi({
+      "GET /api/connections": { connections: [gitlabConnection], availableApps: [] },
+      "GET /api/connections/c1/status": { status: "active" },
     })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections" })
 
-    async function moveRight(account: string) {
-      screen.getByRole("button", { name: `Reorder ${account}` }).focus()
-      await userEvent.keyboard(" ")
-      await userEvent.keyboard("{ArrowRight}")
-      await userEvent.keyboard(" ")
-    }
+    const item = await within(await screen.findByRole("list", { name: "Connections" })).findByRole("listitem", { name: "dev" })
+    expect(within(item).getByRole("link", { name: "3 repositories" })).toBeInTheDocument()
+    expect(screen.queryByRole("table", { name: "Connections" })).not.toBeInTheDocument()
+    expect(screen.getByRole("combobox", { name: "Sort by" })).toBeInTheDocument()
+  })
 
-    it("shows the saved order and saves a card moved with the keyboard", async () => {
-      let saved: unknown
-      let finish: (response: Response) => void = () => {}
-      mockApi({
-        "GET /api/connections": three,
-        ...statuses,
-        "PUT /api/connections/order": (init?: RequestInit) => {
-          saved = JSON.parse(String(init?.body))
-          // Held open so the test can look before the server answers.
-          return new Promise<Response>((resolve) => {
-            finish = resolve
-          }) as unknown as Response
-        },
-      })
-      renderWithProviders(<App />, { route: "/repositories?tab=installation" })
-      await screen.findByRole("list", { name: "Connections" })
-      expect(accounts()).toEqual(["bravo", "alpha", "charlie"])
-
-      await moveRight("bravo")
-
-      await waitFor(() => expect(saved).toEqual({ ids: ["c2", "c1", "c3"] }))
-      // Moved before the server answers.
-      expect(accounts()).toEqual(["alpha", "bravo", "charlie"])
-      finish(new Response(null, { status: 204 }))
+  it("lets members look at connections but not add, remove or reconnect them", async () => {
+    mockApi({
+      ...memberRoutes,
+      "GET /api/connections": {
+        connections: [{ ...gitlabConnection, credentialsRejectedAt: "2026-03-20T00:00:00.000Z" }],
+        availableApps: ["github"],
+      },
+      "GET /api/connections/c1/status": { status: "revoked" },
     })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections" })
 
-    it("puts the cards back when the order cannot be saved", async () => {
-      mockApi({
-        "GET /api/connections": three,
-        ...statuses,
-        "PUT /api/connections/order": () => jsonResponse(409, { message: "Connections changed" }),
-      })
-      renderWithProviders(<App />, { route: "/repositories?tab=installation" })
-      await screen.findByRole("list", { name: "Connections" })
-
-      await moveRight("bravo")
-
-      expect(await screen.findByText("Connections changed")).toBeInTheDocument()
-      await waitFor(() => expect(accounts()).toEqual(["bravo", "alpha", "charlie"]))
-    })
-
-    it("offers no handle while searching or to members", async () => {
-      mockApi({ "GET /api/connections": three, ...statuses })
-      const { unmount } = renderWithProviders(<App />, { route: "/repositories?tab=installation" })
-      await screen.findByRole("list", { name: "Connections" })
-      expect(screen.getByRole("button", { name: "Reorder alpha" })).toBeInTheDocument()
-
-      await userEvent.type(screen.getByRole("searchbox", { name: "Search connections" }), "a")
-      expect(screen.queryByRole("button", { name: /^Reorder/ })).not.toBeInTheDocument()
-      expect(screen.getByText("Clear search and filters to reorder.")).toBeInTheDocument()
-      unmount()
-
-      const asMember = testWorkspaces.map((workspace) => ({ ...workspace, role: "member" }))
-      mockApi({
-        "GET /api/auth/me": { user: testUser, workspaces: asMember },
-        "GET /api/workspaces": { workspaces: asMember },
-        "GET /api/connections": three,
-        ...statuses,
-      })
-      renderWithProviders(<App />, { route: "/repositories?tab=installation" })
-      await screen.findByRole("list", { name: "Connections" })
-      expect(screen.queryByRole("button", { name: /^Reorder/ })).not.toBeInTheDocument()
-    })
+    const dev = await findCard("dev")
+    await within(dev).findByText("Inactive")
+    expect(screen.queryByRole("button", { name: "Add connection" })).not.toBeInTheDocument()
+    expect(within(dev).queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument()
+    expect(within(dev).getByRole("link", { name: "3 repositories" })).toBeInTheDocument()
+    await userEvent.click(within(dev).getByRole("button", { name: "Actions for dev" }))
+    expect(await screen.findByRole("menuitem", { name: "Details" })).toBeInTheDocument()
+    expect(screen.queryByRole("menuitem", { name: "Remove" })).not.toBeInTheDocument()
   })
 
   it("reconnects a connection whose credentials were rejected", async () => {
@@ -333,14 +342,14 @@ describe("Connections page", () => {
       },
       "GET /api/connections/c1/status": { status: "revoked" },
     })
-    renderWithProviders(<App />, { route: "/repositories?tab=installation" })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections" })
 
     await userEvent.click(await within(await findCard("dev")).findByRole("button", { name: "Reconnect" }))
 
     const sheet = await screen.findByRole("dialog")
     expect(within(sheet).getByRole("heading", { name: "Reconnect dev" })).toBeInTheDocument()
     expect(within(sheet).getByRole("combobox", { name: "Provider" })).toHaveTextContent("GitLab")
-    expect(within(sheet).getByRole("checkbox", { name: "Self-hosted" })).toBeChecked()
+    expect(within(sheet).getByRole("radio", { name: "Self-hosted" })).toBeChecked()
     expect(within(sheet).getByRole("textbox", { name: "Host" })).toHaveValue("gitlab.acme.com")
   })
 
@@ -380,7 +389,7 @@ describe("Connections page", () => {
     })
     const writeText = vi.fn().mockResolvedValue(undefined)
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true })
-    renderWithProviders(<App />, { route: "/repositories?tab=installation" })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections" })
 
     await openRowAction("dev", "Details")
     const sheet = await screen.findByRole("dialog")
@@ -411,7 +420,7 @@ describe("Connections page", () => {
         return new Response(null, { status: 204 })
       },
     })
-    renderWithProviders(<App />, { route: "/repositories?tab=installation" })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections" })
 
     expect(await screen.findByText("GitLab token")).toBeInTheDocument()
     await openRowAction("dev", "Remove")
@@ -446,7 +455,7 @@ describe("Connections page", () => {
         ],
       },
     })
-    renderWithProviders(<App />, { route: "/repositories?tab=installation" })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections" })
 
     await openRowAction("old", "Manage repositories")
 
@@ -467,7 +476,7 @@ describe("Connections page", () => {
       "GET /api/connections/c1/status": { status: "active" },
       "GET /api/repos": { repos: [addedRepo("r1", "team/web")] },
     })
-    renderWithProviders(<App />, { route: "/repositories?tab=installation" })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections" })
 
     await openRowAction("dev", "Manage repositories")
 
@@ -476,13 +485,11 @@ describe("Connections page", () => {
     expect(screen.getByRole("link", { name: "team/web" })).toBeInTheDocument()
   })
 
-  it("offers every forge kind as a filter even with one connection", async () => {
-    mockApi({
-      "GET /api/connections": { connections: [gitlabConnection], availableApps: [] },
-      "GET /api/connections/c1/status": { status: "active" },
-    })
-    renderWithProviders(<App />, { route: "/repositories?tab=installation" })
-    await screen.findByText("GitLab token")
+  it("offers every forge kind as a filter, not only the ones connected", async () => {
+    const six = Array.from({ length: 6 }, (_, index) => ({ ...gitlabConnection, id: `c${index}`, accountLogin: `acct${index}` }))
+    mockApi({ "GET /api/connections": { connections: six, availableApps: [] } })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections" })
+    await findCard("acct5")
 
     await userEvent.click(screen.getByRole("button", { name: "Filters" }))
     await userEvent.click(await screen.findByRole("combobox", { name: "Forge" }))
@@ -498,14 +505,19 @@ describe("Connections page", () => {
           gitlabConnection,
           { ...gitlabConnection, id: "c2", accountLogin: "old", host: "gitlab.example.com" },
           { ...gitlabConnection, id: "c3", provider: "github", host: "github.com", kind: "github_app", accountLogin: "acme" },
+          // Filters only show past five connections.
+          ...["f1", "f2", "f3"].map((login) => ({ ...gitlabConnection, id: login, accountLogin: login })),
         ],
         availableApps: [],
       },
       "GET /api/connections/c1/status": { status: "active" },
       "GET /api/connections/c2/status": { status: "revoked" },
       "GET /api/connections/c3/status": { status: "active" },
+      "GET /api/connections/f1/status": { status: "active" },
+      "GET /api/connections/f2/status": { status: "active" },
+      "GET /api/connections/f3/status": { status: "active" },
     })
-    renderWithProviders(<App />, { route: "/repositories?tab=installation" })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections" })
     await screen.findByText("acme")
 
     const search = screen.getByRole("searchbox", { name: "Search connections" })
@@ -514,7 +526,7 @@ describe("Connections page", () => {
     await userEvent.type(search, "-nothing")
     expect(screen.getByText("No connections match your filters.")).toBeInTheDocument()
     await userEvent.clear(search)
-    expect(accounts()).toEqual(["dev", "old", "acme"])
+    expect(accounts()).toEqual(["dev", "old", "acme", "f1", "f2", "f3"])
 
     await chooseFilter("Forge", "GitHub App")
     expect(accounts()).toEqual(["acme"])
@@ -522,7 +534,7 @@ describe("Connections page", () => {
     const chip = screen.getByRole("button", { name: "Remove Forge filter" })
     expect(chip.parentElement).toHaveTextContent("Forge: GitHub App")
     await userEvent.click(chip)
-    expect(accounts()).toEqual(["dev", "old", "acme"])
+    expect(accounts()).toEqual(["dev", "old", "acme", "f1", "f2", "f3"])
     expect(screen.queryByRole("button", { name: "Remove Forge filter" })).not.toBeInTheDocument()
 
     await screen.findByTitle(/rejected the stored credentials/)
@@ -546,22 +558,22 @@ const addedRepo = (id: string, fullPath: string, extra: Record<string, unknown> 
 })
 
 describe("Repositories page", () => {
-  it("points to Installation when nothing is connected", async () => {
+  it("points to Connections when nothing is connected", async () => {
     mockApi({ "GET /api/connections": { connections: [], availableApps: ["github"] } })
     renderWithProviders(<App />, { route: "/repositories?tab=repositories" })
 
     expect(await screen.findByText("No forge connected")).toBeInTheDocument()
     expect(screen.getByRole("link", { name: "Connect a forge" })).toHaveAttribute(
       "href",
-      "/repositories?tab=installation",
+      "/repositories?tab=connections",
     )
   })
 
-  it("opens on Installation when nothing is connected", async () => {
+  it("opens on Connections when nothing is connected", async () => {
     mockApi({ "GET /api/connections": { connections: [], availableApps: ["github"] } })
     renderWithProviders(<App />, { route: "/repositories" })
 
-    expect(await screen.findByRole("tab", { name: "Installation" })).toHaveAttribute("aria-selected", "true")
+    expect(await screen.findByRole("tab", { name: "Connections" })).toHaveAttribute("aria-selected", "true")
     expect(screen.getByText("No connections yet")).toBeInTheDocument()
   })
 
@@ -578,11 +590,23 @@ describe("Repositories page", () => {
     expect(screen.getByRole("link", { name: "Repositories" })).toHaveAttribute("href", "/repositories")
     expect(screen.queryByRole("link", { name: "Connections" })).not.toBeInTheDocument()
 
-    await userEvent.click(screen.getByRole("tab", { name: "Installation" }))
-    expect(await screen.findByRole("list", { name: "Connections" })).toBeInTheDocument()
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Repositories", "Connections"])
+    await userEvent.click(screen.getByRole("tab", { name: "Connections" }))
+    expect(await screen.findByRole("table", { name: "Connections" })).toBeInTheDocument()
   })
 
-  it("sends the old /connections path to Installation and keeps the GitHub return toast", async () => {
+  it("still opens Connections from an old ?tab=installation link", async () => {
+    mockApi({
+      "GET /api/connections": { connections: [gitlabConnection], availableApps: ["github"] },
+      "GET /api/connections/c1/status": { status: "active" },
+    })
+    renderWithProviders(<App />, { route: "/repositories?tab=installation&connected=github" })
+
+    expect(await screen.findByText("GitHub connected")).toBeInTheDocument()
+    expect(await screen.findByRole("tab", { name: "Connections" })).toHaveAttribute("aria-selected", "true")
+  })
+
+  it("sends the old /connections path to Connections and keeps the GitHub return toast", async () => {
     mockApi({
       "GET /api/connections": { connections: [gitlabConnection], availableApps: ["github"] },
       "GET /api/connections/c1/status": { status: "active" },
@@ -590,7 +614,7 @@ describe("Repositories page", () => {
     renderWithProviders(<App />, { route: "/connections?connected=github" })
 
     expect(await screen.findByText("GitHub connected")).toBeInTheDocument()
-    expect(screen.getByRole("tab", { name: "Installation" })).toHaveAttribute("aria-selected", "true")
+    expect(await screen.findByRole("tab", { name: "Connections" })).toHaveAttribute("aria-selected", "true")
   })
 
   it("toasts the forge that sent the browser back", async () => {
@@ -598,14 +622,14 @@ describe("Repositories page", () => {
       "GET /api/connections": { connections: [gitlabConnection], availableApps: ["gitlab"] },
       "GET /api/connections/c1/status": { status: "active" },
     })
-    renderWithProviders(<App />, { route: "/repositories?tab=installation&connected=gitlab" })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections&connected=gitlab" })
 
     expect(await screen.findByText("GitLab connected")).toBeInTheDocument()
   })
 
   it("explains a cancelled GitLab sign-in", async () => {
     mockApi({ "GET /api/connections": { connections: [], availableApps: ["gitlab"] } })
-    renderWithProviders(<App />, { route: "/repositories?tab=installation&error=gitlab_oauth_denied" })
+    renderWithProviders(<App />, { route: "/repositories?tab=connections&error=gitlab_oauth_denied" })
 
     expect(await screen.findByText("GitLab sign-in was cancelled")).toBeInTheDocument()
   })
@@ -723,7 +747,7 @@ describe("Repositories page", () => {
     })
     renderWithProviders(<App />, { route: "/repositories" })
 
-    const row = (await screen.findByRole("switch", { name: "Reviews for team/web" })).closest("li")!
+    const row = (await screen.findByRole("switch", { name: "Reviews for team/web" })).closest("tr")!
     expect(within(row).getByText("dev")).toBeInTheDocument()
     // Review config is edited on the Review settings page, not here.
     expect(within(row).queryByRole("button", { name: "Settings" })).not.toBeInTheDocument()
@@ -823,9 +847,12 @@ describe("Repositories page", () => {
     })
     renderWithProviders(<App />, { route: "/repositories" })
 
-    const row = (name: string) => screen.getByRole("link", { name }).closest("li")!
-    await waitFor(() => expect(within(row("team/web")).getByText("Active")).toBeInTheDocument())
-    expect(within(row("old/api")).getByText("Inactive")).toBeInTheDocument()
+    // Only a connection that needs attention gets a badge; healthy ones and
+    // ones still being checked say nothing.
+    const row = (name: string) => screen.getByRole("row", { name })
+    await waitFor(() => expect(within(row("old/api")).getByText("Inactive")).toBeInTheDocument())
+    expect(within(row("team/web")).queryByText("Active")).not.toBeInTheDocument()
+    expect(screen.queryByText("Checking...")).not.toBeInTheDocument()
   })
 
   it("says automatic reviews are paused for a connection whose credentials were refused", async () => {
@@ -853,8 +880,8 @@ describe("Repositories page", () => {
     expect(alert).toHaveTextContent("Automatic reviews are paused")
     expect(alert).toHaveTextContent("old (gitlab.com)")
     expect(alert).not.toHaveTextContent("dev (gitlab.com)")
-    const row = screen.getByRole("link", { name: "old/api" }).closest("li")!
-    expect(within(row).getByText("Inactive")).toBeInTheDocument()
+    // The stored flag shows while the check is still running.
+    expect(within(screen.getByRole("row", { name: "old/api" })).getByText("Inactive")).toBeInTheDocument()
   })
 
   it("drops the paused notice once a live check accepts the credentials", async () => {
@@ -868,142 +895,200 @@ describe("Repositories page", () => {
     })
     renderWithProviders(<App />, { route: "/repositories" })
 
-    const row = () => screen.getByRole("link", { name: "team/web" }).closest("li")!
-    await waitFor(() => expect(within(row()).getByText("Active")).toBeInTheDocument())
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+    await screen.findByRole("row", { name: "team/web" })
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument())
+    expect(within(screen.getByRole("row", { name: "team/web" })).queryByText("Inactive")).not.toBeInTheDocument()
   })
 
-  describe("reordering", () => {
+  describe("sorting", () => {
     const routes = {
       "GET /api/connections": { connections: [gitlabConnection], availableApps: [] },
       "GET /api/connections/c1/status": { status: "active" },
       "GET /api/repos": {
-        // The API lists by path; the cards follow position, unplaced ones last.
+        // The API lists by path; with no column sorted the rows follow the
+        // saved position, unplaced ones last.
         repos: [
           addedRepo("r1", "team/api", { position: 1 }),
-          addedRepo("r2", "team/docs"),
+          addedRepo("r2", "team/docs", { enabled: false }),
           addedRepo("r3", "team/web", { position: 0 }),
         ],
       },
+      "GET /api/repos/last-reviews": {
+        lastReviews: {
+          r1: { id: "j1", number: 7, status: "completed", verdict: "pass", createdAt: "2026-03-10T12:00:00.000Z" },
+          r3: { id: "j3", number: 9, status: "completed", verdict: "pass", createdAt: "2026-03-15T12:00:00.000Z" },
+        },
+      },
     }
     const repoOrder = () =>
-      within(screen.getByRole("list", { name: "Repositories" }))
-        .getAllByRole("listitem")
-        .map((item) => item.getAttribute("aria-label"))
+      within(screen.getByRole("table", { name: "Repositories" }))
+        .getAllByRole("row")
+        .slice(1)
+        .map((row) => row.getAttribute("aria-label"))
 
-    // Same layout stand-in as the Connections reordering tests.
-    beforeEach(() => {
-      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
-        const item = this.closest("li")
-        const index = item ? Array.from(item.parentElement!.children).indexOf(item) : -1
-        const left = index < 0 ? 0 : index * 300
-        return { x: left, y: 0, left, top: 0, right: left + 280, bottom: 200, width: 280, height: 200, toJSON() {} } as DOMRect
-      })
-    })
-    afterEach(() => {
-      vi.restoreAllMocks()
-    })
-
-    async function moveRight(path: string) {
-      screen.getByRole("button", { name: `Reorder ${path}` }).focus()
-      await userEvent.keyboard(" ")
-      await userEvent.keyboard("{ArrowRight}")
-      await userEvent.keyboard(" ")
-    }
-
-    it("orders cards by position and saves a card moved with the keyboard", async () => {
-      let saved: unknown
-      let finish: (response: Response) => void = () => {}
-      mockApi({
-        ...routes,
-        "PUT /api/repos/order": (init?: RequestInit) => {
-          saved = JSON.parse(String(init?.body))
-          // Held open so the test can look before the server answers.
-          return new Promise<Response>((resolve) => {
-            finish = resolve
-          }) as unknown as Response
-        },
-      })
+    it("keeps the saved order until a column is sorted, and offers no drag handles", async () => {
+      mockApi(routes)
       renderWithProviders(<App />, { route: "/repositories?tab=repositories" })
-      await screen.findByRole("list", { name: "Repositories" })
+      await screen.findByRole("row", { name: "team/web" })
+      expect(repoOrder()).toEqual(["team/web", "team/api", "team/docs"])
+      expect(screen.queryByRole("button", { name: /^Reorder/ })).not.toBeInTheDocument()
+
+      await userEvent.click(screen.getByRole("button", { name: "Repository" }))
+      expect(repoOrder()).toEqual(["team/api", "team/docs", "team/web"])
+      await userEvent.click(screen.getByRole("button", { name: "Repository" }))
+      expect(repoOrder()).toEqual(["team/web", "team/docs", "team/api"])
+      // A third click goes back to the saved order.
+      await userEvent.click(screen.getByRole("button", { name: "Repository" }))
+      expect(repoOrder()).toEqual(["team/web", "team/api", "team/docs"])
+    })
+
+    it("sorts by last review and by whether reviews are on", async () => {
+      mockApi(routes)
+      renderWithProviders(<App />, { route: "/repositories?tab=repositories" })
+      await screen.findByRole("link", { name: /^!9/ })
+
+      await userEvent.click(screen.getByRole("button", { name: "Last review" }))
+      // Never reviewed sorts as the oldest.
+      expect(repoOrder()).toEqual(["team/docs", "team/api", "team/web"])
+      await userEvent.click(screen.getByRole("button", { name: "Last review" }))
       expect(repoOrder()).toEqual(["team/web", "team/api", "team/docs"])
 
-      await moveRight("team/web")
-
-      await waitFor(() => expect(saved).toEqual({ ids: ["r1", "r3", "r2"] }))
-      expect(repoOrder()).toEqual(["team/api", "team/web", "team/docs"])
-      finish(new Response(null, { status: 204 }))
+      await userEvent.click(screen.getByRole("button", { name: "Reviews" }))
+      expect(repoOrder()).toEqual(["team/docs", "team/api", "team/web"])
     })
 
-    it("puts the cards back when the order cannot be saved", async () => {
-      mockApi({ ...routes, "PUT /api/repos/order": () => jsonResponse(409, { message: "Repositories changed" }) })
+    it("sorts with a select on phones", async () => {
+      setViewportWidth(375)
+      mockApi(routes)
       renderWithProviders(<App />, { route: "/repositories?tab=repositories" })
-      await screen.findByRole("list", { name: "Repositories" })
+      const items = async () =>
+        within(await screen.findByRole("list", { name: "Repositories" }))
+          .getAllByRole("listitem")
+          .map((item) => item.getAttribute("aria-label"))
+      await waitFor(async () => expect(await items()).toEqual(["team/web", "team/api", "team/docs"]))
 
-      await moveRight("team/web")
-
-      // The server's explanation, not a generic failure.
-      expect(await screen.findByText("Repositories changed")).toBeInTheDocument()
-      await waitFor(() => expect(repoOrder()).toEqual(["team/web", "team/api", "team/docs"]))
+      await userEvent.click(screen.getByRole("combobox", { name: "Sort by" }))
+      await userEvent.click(await screen.findByRole("option", { name: "Repository" }))
+      expect(await items()).toEqual(["team/api", "team/docs", "team/web"])
     })
+  })
 
-    it("falls back to a generic message for other failures", async () => {
-      mockApi({ ...routes, "PUT /api/repos/order": () => jsonResponse(500, { message: "boom" }) })
-      renderWithProviders(<App />, { route: "/repositories?tab=repositories" })
-      await screen.findByRole("list", { name: "Repositories" })
-
-      await moveRight("team/web")
-
-      expect(await screen.findByText("Could not save the repository order")).toBeInTheDocument()
+  it("marks a repository with reviews off and links its settings", async () => {
+    mockApi({
+      "GET /api/connections": { connections: [gitlabConnection], availableApps: [] },
+      "GET /api/connections/c1/status": { status: "active" },
+      "GET /api/repos": {
+        repos: [addedRepo("r1", "team/api", { enabled: false }), addedRepo("r2", "team/web", { settings: { profile: "strict" } })],
+      },
     })
+    renderWithProviders(<App />, { route: "/repositories?tab=repositories" })
 
-    it("saves quick moves one after the other and keeps the last order", async () => {
-      const saved: unknown[] = []
-      const finishers: ((response: Response) => void)[] = []
+    const off = await screen.findByRole("row", { name: "team/api" })
+    expect(within(off).getByText("Reviews off")).toBeInTheDocument()
+    expect(within(off).getByRole("link", { name: "Global" })).toHaveAttribute("href", "/configuration?repo=r1")
+    const on = screen.getByRole("row", { name: "team/web" })
+    expect(within(on).queryByText("Reviews off")).not.toBeInTheDocument()
+    expect(within(on).getByRole("link", { name: "Custom" })).toHaveAttribute("href", "/configuration?repo=r2")
+  })
+
+  describe("bulk actions", () => {
+    const repos = [addedRepo("r1", "team/api", { enabled: false }), addedRepo("r2", "team/web", { enabled: false }), addedRepo("r3", "team/docs")]
+    const base = {
+      "GET /api/connections": { connections: [gitlabConnection], availableApps: [] },
+      "GET /api/connections/c1/status": { status: "active" },
+    }
+
+    it("enables the selected repositories in one request", async () => {
+      const posted: unknown[] = []
       mockApi({
-        ...routes,
-        "PUT /api/repos/order": (init?: RequestInit) => {
-          saved.push(JSON.parse(String(init?.body)))
-          return new Promise<Response>((resolve) => finishers.push(resolve)) as unknown as Response
+        ...base,
+        "GET /api/repos": { repos },
+        "POST /api/repos/bulk": (init?: RequestInit) => {
+          posted.push(JSON.parse(String(init?.body)))
+          return jsonResponse(200, {
+            results: [
+              { id: "r1", webhook: { active: true } },
+              { id: "r2", webhook: { active: false, error: "GitLab refused the webhook" } },
+            ],
+          })
         },
       })
       renderWithProviders(<App />, { route: "/repositories?tab=repositories" })
-      await screen.findByRole("list", { name: "Repositories" })
 
-      await moveRight("team/web")
-      await moveRight("team/web")
+      await userEvent.click(await screen.findByRole("checkbox", { name: "Select team/api" }))
+      await userEvent.click(screen.getByRole("checkbox", { name: "Select team/web" }))
+      const bar = screen.getByRole("region", { name: "Bulk actions" })
+      expect(bar).toHaveTextContent("2 selected")
+      await userEvent.click(within(bar).getByRole("button", { name: "Enable reviews" }))
 
-      // The second save waits for the first.
-      await waitFor(() => expect(saved).toHaveLength(1))
-      expect(repoOrder()).toEqual(["team/api", "team/docs", "team/web"])
-      finishers[0](new Response(null, { status: 204 }))
-      await waitFor(() => expect(saved).toEqual([{ ids: ["r1", "r3", "r2"] }, { ids: ["r1", "r2", "r3"] }]))
-      // The first save's refetch would bring back the old order; only the last one refetches.
-      expect(repoOrder()).toEqual(["team/api", "team/docs", "team/web"])
-      finishers[1](new Response(null, { status: 204 }))
+      await waitFor(() => expect(posted).toEqual([{ action: "enable", ids: ["r1", "r2"] }]))
+      expect(await screen.findByText("Reviews enabled for 2 repositories")).toBeInTheDocument()
+      expect(screen.getByText("team/web: GitLab refused the webhook")).toBeInTheDocument()
+      // A finished action clears the selection.
+      await waitFor(() => expect(screen.queryByRole("region", { name: "Bulk actions" })).not.toBeInTheDocument())
     })
 
-    it("offers no handle while searching or to members", async () => {
-      mockApi(routes)
-      const { unmount } = renderWithProviders(<App />, { route: "/repositories?tab=repositories" })
-      await screen.findByRole("list", { name: "Repositories" })
-      expect(screen.getByRole("button", { name: "Reorder team/api" })).toBeInTheDocument()
-
-      await userEvent.type(screen.getByRole("searchbox", { name: "Search repositories" }), "team")
-      expect(screen.queryByRole("button", { name: /^Reorder/ })).not.toBeInTheDocument()
-      expect(screen.getByText("Clear search and filters to reorder.")).toBeInTheDocument()
-      unmount()
-
-      const asMember = testWorkspaces.map((workspace) => ({ ...workspace, role: "member" }))
+    it("selects a whole page from the header and confirms before removing", async () => {
+      const posted: unknown[] = []
+      let removed = false
       mockApi({
-        ...routes,
-        "GET /api/auth/me": { user: testUser, workspaces: asMember },
-        "GET /api/workspaces": { workspaces: asMember },
+        ...base,
+        "GET /api/repos": () => jsonResponse(200, { repos: removed ? [] : repos }),
+        "POST /api/repos/bulk": (init?: RequestInit) => {
+          posted.push(JSON.parse(String(init?.body)))
+          removed = true
+          return jsonResponse(200, { results: [{ id: "r1" }, { id: "r2" }, { id: "r3" }] })
+        },
       })
       renderWithProviders(<App />, { route: "/repositories?tab=repositories" })
-      await screen.findByRole("list", { name: "Repositories" })
-      expect(screen.queryByRole("button", { name: /^Reorder/ })).not.toBeInTheDocument()
+
+      await userEvent.click(await screen.findByRole("checkbox", { name: "Select all repositories on this page" }))
+      const bar = screen.getByRole("region", { name: "Bulk actions" })
+      expect(bar).toHaveTextContent("3 selected")
+      await userEvent.click(within(bar).getByRole("button", { name: "Remove" }))
+
+      const dialog = await screen.findByRole("dialog")
+      expect(within(dialog).getByRole("heading", { name: "Remove 3 repositories?" })).toBeInTheDocument()
+      expect(posted).toEqual([])
+      await userEvent.click(within(dialog).getByRole("button", { name: "Remove 3 repositories" }))
+
+      // In the order shown: never placed, so by path.
+      await waitFor(() => expect(posted).toEqual([{ action: "remove", ids: ["r1", "r3", "r2"] }]))
+      expect(await screen.findByText("No repositories added")).toBeInTheDocument()
     })
+  })
+
+  it("lets members see repositories but not change them", async () => {
+    mockApi({
+      ...memberRoutes,
+      "GET /api/connections": { connections: [gitlabConnection], availableApps: [] },
+      "GET /api/connections/c1/status": { status: "active" },
+      "GET /api/repos": { repos: [addedRepo("r1", "team/web")] },
+    })
+    renderWithProviders(<App />, { route: "/repositories?tab=repositories" })
+
+    expect(await screen.findByRole("switch", { name: "Reviews for team/web" })).toBeDisabled()
+    expect(screen.queryByRole("button", { name: "Add repository" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole("button", { name: "Actions for team/web" }))
+    expect(await screen.findByRole("menuitem", { name: "Review settings" })).toBeInTheDocument()
+    expect(screen.queryByRole("menuitem", { name: "Remove" })).not.toBeInTheDocument()
+  })
+
+  it("offers a retry when the repositories cannot be loaded", async () => {
+    let failing = true
+    mockApi({
+      "GET /api/connections": { connections: [gitlabConnection], availableApps: [] },
+      "GET /api/connections/c1/status": { status: "active" },
+      "GET /api/repos": () =>
+        failing ? jsonResponse(500, { message: "Database unavailable" }) : jsonResponse(200, { repos: [addedRepo("r1", "team/web")] }),
+    })
+    renderWithProviders(<App />, { route: "/repositories?tab=repositories" })
+
+    expect(await screen.findByText("Database unavailable", undefined, { timeout: 5000 })).toBeInTheDocument()
+    failing = false
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }))
+    expect(await screen.findByRole("row", { name: "team/web" })).toBeInTheDocument()
   })
 
   it("shows each repository's last review", async () => {
@@ -1022,8 +1107,7 @@ describe("Repositories page", () => {
       },
     })
     renderWithProviders(<App />, { route: "/repositories?tab=repositories" })
-    const card = async (path: string) =>
-      within(await within(await screen.findByRole("list", { name: "Repositories" })).findByRole("listitem", { name: path }))
+    const card = async (path: string) => within(await screen.findByRole("row", { name: path }))
 
     const api = await card("team/api")
     expect(await api.findByRole("link", { name: /^!7/ })).toHaveAttribute("href", "/reviews/j1")
@@ -1088,14 +1172,20 @@ describe("Repositories page", () => {
       "GET /api/repos": { repos },
     })
     renderWithProviders(<App />, { route: "/repositories?tab=repositories" })
-    const items = async () =>
-      within(await screen.findByRole("list", { name: "Repositories" })).getAllByRole("listitem")
+    // The header row, then one row per repository on the page.
+    const rows = async () => within(await screen.findByRole("table", { name: "Repositories" })).getAllByRole("row").slice(1)
 
-    expect(await items()).toHaveLength(24)
-    await userEvent.click(screen.getByRole("button", { name: "Show more (6 remaining)" }))
+    expect(await rows()).toHaveLength(10)
+    expect(screen.getByText("Showing 1-10 of 30")).toBeInTheDocument()
+    await userEvent.click(screen.getByRole("button", { name: "Last page" }))
 
-    expect(await items()).toHaveLength(30)
-    expect(screen.queryByRole("button", { name: /^Show more/ })).not.toBeInTheDocument()
+    expect(await rows()).toHaveLength(10)
+    expect(screen.getByText("Showing 21-30 of 30")).toBeInTheDocument()
+    expect(screen.getByRole("row", { name: "team/repo-29" })).toBeInTheDocument()
+
+    // A new search starts again from the first page.
+    await userEvent.type(screen.getByRole("searchbox", { name: "Search repositories" }), "repo")
+    await waitFor(() => expect(screen.getByText("Showing 1-10 of 30")).toBeInTheDocument())
   })
 
   it("asks for confirmation before removing a repository", async () => {

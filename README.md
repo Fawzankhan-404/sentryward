@@ -2460,9 +2460,10 @@ rate limited (20 requests per 15 minutes per IP).
 
 | Method | Path | Description |
 | ------ | ---- | ----------- |
-| GET    | `/api/repos?connectionId=` | Repositories the connection can see, by path, with their enabled flag and `position` (the Repositories tab's saved order, or null) |
+| GET    | `/api/repos?connectionId=` | Repositories the connection can see, by path, with their enabled flag and `position` (the saved order the Repositories tab shows when no column is sorted, or null) |
 | GET    | `/api/repos/last-reviews` | `{ lastReviews }`, each added repository's newest run that wasn't skipped or superseded, by repository id; repositories with none are left out |
 | PUT    | `/api/repos/order` | Admins: `{ ids }`, every added repository in the workspace in the order to show them; 409 if the set has changed |
+| POST   | `/api/repos/bulk` | Admins: `{ action, ids }` with `action` one of `enable`, `disable`, `remove` and 1-100 repository ids; 404 and no change unless every id is the workspace's. Returns `{ results: [{ id, webhook? }] }`, with `webhook` reporting each enabled repository's hook as `POST /api/repos` does |
 | POST   | `/api/repos` | `{ connectionId, externalId }`, enables a repository for review |
 | PATCH  | `/api/repos/:id` | `{ enabled?, settings?, settingsRevision?, followGlobal? }`, with `settingsRevision` required when `settings` is sent; `settings` replaces the saved review overrides, `followGlobal` makes the repository ignore them and its [folders](#folder-settings) and use only the global config. `settingsRevision` comes from the repository list or a previous save; 409 if it is missing or the settings changed since |
 | POST   | `/api/repos/:id/directories` | `{ path }`; adds a [folder](#folder-settings) with no settings of its own (400 if it overlaps a saved one) |

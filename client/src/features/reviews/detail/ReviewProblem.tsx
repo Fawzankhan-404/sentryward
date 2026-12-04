@@ -13,9 +13,9 @@ function fixFor(kind: ReviewErrorKind, review: ReviewDetail): { label: string; t
     case "llm_config":
       return { label: "Choose an LLM connection", to: "/configuration?tab=llm" }
     case "forge_credentials":
-      return { label: "Reconnect the account", to: "/repositories?tab=installation" }
+      return { label: "Reconnect the account", to: "/repositories?tab=connections" }
     case "forge_access":
-      return { label: "Check the installation", to: "/repositories?tab=installation" }
+      return { label: "Check the installation", to: "/repositories?tab=connections" }
     case "repo_disabled":
       return { label: "Turn reviews back on", to: "/repositories" }
     case "privacy":

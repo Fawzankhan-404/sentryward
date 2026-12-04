@@ -35,6 +35,8 @@ export type TokenMethod = Extract<ConnectMethod, { type: "token" }>
 
 export interface HostingOption {
   label: string
+  // One line under the label on the add-connection sheet's hosting cards.
+  description: string
   hint: ReactNode
   method: ConnectMethod
 }
@@ -46,8 +48,8 @@ export interface ProviderDefinition {
   fileUrl(host: string, project: string, sha: string, path: string, startLine: number, endLine: number): string
   icon: ComponentType<SVGProps<SVGSVGElement>>
   kindLabel: Partial<Record<Connection["kind"], string>>
-  // The add-connection sheet offers selfHosted behind a checkbox, so a forge
-  // without it simply hides the checkbox.
+  // The add-connection sheet offers selfHosted as a Cloud / Self-hosted toggle,
+  // so a forge without it simply hides the toggle.
   hosting: { cloud: HostingOption; selfHosted?: HostingOption }
 }
 
@@ -77,11 +79,13 @@ export const PROVIDERS: Record<Provider, ProviderDefinition> = {
     hosting: {
       cloud: {
         label: "GitHub.com",
+        description: "Accounts and organizations on github.com",
         hint: "Install the Sentryward GitHub App on the accounts and repositories to review.",
         method: { type: "app", name: "GitHub App", installHref: "/api/connections/github/install" },
       },
       selfHosted: {
         label: "Self-hosted",
+        description: "GitHub Enterprise Server on your own domain",
         hint: (
           <>
             A personal access token from GitHub Enterprise Server with the <code>repo</code> and{" "}
@@ -105,6 +109,7 @@ export const PROVIDERS: Record<Provider, ProviderDefinition> = {
     hosting: {
       cloud: {
         label: "GitLab.com",
+        description: "Groups and projects on gitlab.com",
         hint: GITLAB_TOKEN_HINT,
         method: {
           type: "token",
@@ -116,6 +121,7 @@ export const PROVIDERS: Record<Provider, ProviderDefinition> = {
       },
       selfHosted: {
         label: "Self-hosted",
+        description: "Your own GitLab instance",
         hint: GITLAB_TOKEN_HINT,
         method: { type: "token", oauth: GITLAB_OAUTH, hostPlaceholder: "gitlab.example.com", tokenPlaceholder: "glpat-..." },
       },

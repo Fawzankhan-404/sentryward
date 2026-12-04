@@ -442,6 +442,125 @@ describe("DELETE /api/repos/:id", () => {
   });
 });
 
+describe("POST /api/repos/bulk", () => {
+  const addRepo = (fullPath: string, externalId: string, data: { enabled?: boolean; webhookId?: string } = {}) =>
+    prisma.repository.create({
+      data: { connectionId, provider: "gitlab", host: "gitlab.com", fullPath, externalId, defaultBranch: "main", ...data },
+    });
+  const bulk = (body: object, as = cookie) => request(app).post("/api/repos/bulk").set("Cookie", as).send(body);
+
+  it("enables several repositories and registers their hooks", async () => {
+    const a = await addRepo("team/a", "1");
+    const b = await addRepo("team/b", "2");
+    const { fetch, calls } = fetchStub([
+      { method: "POST", url: /\/api\/v4\/projects\/1\/hooks$/, body: { id: 11 } },
+      { method: "POST", url: /\/api\/v4\/projects\/2\/hooks$/, status: 403, body: { message: "403 Forbidden" } },
+    ]);
+    vi.stubGlobal("fetch", fetch);
+
+    const res = await bulk({ action: "enable", ids: [a.id, b.id, a.id] });
+
+    expect(res.status).toBe(200);
+    expect(calls.filter((call) => call.method === "POST")).toHaveLength(2);
+    const byId = Object.fromEntries(res.body.results.map((result: { id: string }) => [result.id, result]));
+    expect(byId[a.id].webhook).toEqual({ active: true });
+    // A refused hook is reported for its repository; the repository stays on.
+    expect(byId[b.id].webhook.active).toBe(false);
+    const stored = await prisma.repository.findMany({ orderBy: { fullPath: "asc" } });
+    expect(stored.map((repo) => repo.enabled)).toEqual([true, true]);
+  });
+
+  it("disables several repositories, cancelling their jobs and removing their hooks", async () => {
+    const a = await addRepo("team/a", "1", { enabled: true, webhookId: "11" });
+    const b = await addRepo("team/b", "2", { enabled: true });
+    const untouched = await addRepo("team/c", "3", { enabled: true });
+    const job = (repositoryId: string, number: number) =>
+      prisma.reviewJob.create({ data: { repositoryId, number, headSha: `h${number}`, trigger: "webhook", status: "queued" } });
+    await job(a.id, 1);
+    await job(b.id, 2);
+    const elsewhere = await job(untouched.id, 3);
+    const { fetch, calls } = fetchStub([
+      { method: "DELETE", url: /\/api\/v4\/projects\/1\/hooks\/11$/, status: 204, body: "" },
+    ]);
+    vi.stubGlobal("fetch", fetch);
+
+    const res = await bulk({ action: "disable", ids: [a.id, b.id] });
+
+    expect(res.status).toBe(200);
+    expect(calls.map((call) => call.method)).toEqual(["DELETE"]);
+    const enabled = await prisma.repository.findMany({ select: { id: true, enabled: true } });
+    expect(Object.fromEntries(enabled.map((repo) => [repo.id, repo.enabled]))).toEqual({
+      [a.id]: false,
+      [b.id]: false,
+      [untouched.id]: true,
+    });
+    expect(await prisma.reviewJob.count({ where: { status: "cancelled" } })).toBe(2);
+    expect((await prisma.reviewJob.findUniqueOrThrow({ where: { id: elsewhere.id } })).status).toBe("queued");
+  });
+
+  it("removes several repositories and their hooks", async () => {
+    const a = await addRepo("team/a", "1", { enabled: true, webhookId: "11" });
+    const b = await addRepo("team/b", "2");
+    const kept = await addRepo("team/c", "3");
+    const { fetch, calls } = fetchStub([
+      { method: "DELETE", url: /\/api\/v4\/projects\/1\/hooks\/11$/, status: 204, body: "" },
+    ]);
+    vi.stubGlobal("fetch", fetch);
+
+    const res = await bulk({ action: "remove", ids: [a.id, b.id] });
+
+    expect(res.status).toBe(200);
+    expect(calls.map((call) => call.method)).toEqual(["DELETE"]);
+    expect((await prisma.repository.findMany()).map((repo) => repo.id)).toEqual([kept.id]);
+  });
+
+  it("changes nothing when any repository is not the workspace's", async () => {
+    const mine = await addRepo("team/a", "1");
+    const other = await createUser("other@example.com");
+    const foreign = await prisma.forgeConnection.create({
+      data: { workspaceId: other.workspace.id, provider: "gitlab", host: "gitlab.com", kind: "token", accountLogin: "x" },
+    });
+    const theirs = await prisma.repository.create({
+      data: { connectionId: foreign.id, provider: "gitlab", host: "gitlab.com", fullPath: "x/y", externalId: "9", defaultBranch: "main" },
+    });
+    vi.stubGlobal("fetch", fetchStub([]).fetch);
+
+    expect((await bulk({ action: "remove", ids: [mine.id, theirs.id] })).status).toBe(404);
+    expect((await bulk({ action: "enable", ids: [mine.id, theirs.id] })).status).toBe(404);
+    expect(await prisma.repository.count()).toBe(2);
+    expect((await prisma.repository.findUniqueOrThrow({ where: { id: mine.id } })).enabled).toBe(false);
+  });
+
+  it("rejects an empty, oversized or unknown request", async () => {
+    const ids = Array.from({ length: 101 }, () => crypto.randomUUID());
+    expect((await bulk({ action: "enable", ids: [] })).status).toBe(400);
+    expect((await bulk({ action: "enable", ids })).status).toBe(400);
+    expect((await bulk({ action: "archive", ids: [crypto.randomUUID()] })).status).toBe(400);
+  });
+
+  it("refuses workspace members who are not admins", async () => {
+    const owner = await createUser("owner@example.com");
+    const team = await createTeam(owner.user.id, "Acme");
+    const me = await prisma.user.findUniqueOrThrow({ where: { email: "dev@example.com" } });
+    await addMember(team.id, me.id, "member");
+    const teamConnection = await prisma.forgeConnection.create({
+      data: { workspaceId: team.id, provider: "gitlab", host: "gitlab.com", kind: "token", accountLogin: "acme" },
+    });
+    const repo = await prisma.repository.create({
+      data: { connectionId: teamConnection.id, provider: "gitlab", host: "gitlab.com", fullPath: "acme/api", externalId: "1", defaultBranch: "main" },
+    });
+
+    const res = await request(app)
+      .post("/api/repos/bulk")
+      .set("Cookie", cookie)
+      .set(...inWorkspace(team.id))
+      .send({ action: "remove", ids: [repo.id] });
+
+    expect(res.status).toBe(403);
+    expect(await prisma.repository.findUnique({ where: { id: repo.id } })).not.toBeNull();
+  });
+});
+
 describe("GET /api/repos/:id/config", () => {
   it("resolves saved settings with the repository file from the default branch", async () => {
     const repo = await prisma.repository.create({

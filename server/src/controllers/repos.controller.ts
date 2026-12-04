@@ -16,6 +16,7 @@ import { stripRepositoryEvidence } from "./ruleSuggestions.controller.ts";
 import {
   addDirectorySchema,
   availableReposQuerySchema,
+  bulkReposSchema,
   directoryQuerySchema,
   enableRepoSchema,
   listReposQuerySchema,
@@ -401,18 +402,67 @@ export async function removeDirectory(req: Request, res: Response) {
 // they would read as suggestions for the global settings. Decided ones keep
 // their history without it. Other suggestions citing its comments or
 // dismissals lose those excerpts, so its people's words go with it.
+// Shared by the single and bulk deletes so they cannot drift apart.
+async function deleteRepositories(
+  workspaceId: string,
+  repos: (Awaited<ReturnType<typeof loadOwnedRepo>>)[],
+) {
+  const ids = repos.map((repo) => repo.id);
+  // Take Sentryward's hooks off the forge while the rows still hold their ids.
+  for (const repo of repos) await removeWebhook(repo, repo.connection).catch(() => undefined);
+  await prisma.$transaction(async (tx) => {
+    await dropRepositoriesFromTargets(tx, ids);
+    await tx.ruleSuggestion.deleteMany({ where: { repositoryId: { in: ids }, status: "pending" } });
+    for (const repo of repos) {
+      await stripRepositoryEvidence(tx, workspaceId, { id: repo.id, host: repo.host, fullPath: repo.fullPath });
+    }
+    await tx.repository.deleteMany({ where: { id: { in: ids } } });
+  });
+}
+
 export async function deleteRepo(req: Request, res: Response) {
   const { id } = repoIdParamSchema.parse(req.params);
   const repo = await loadOwnedRepo(req.workspaceId!, id);
-  // Take Sentryward's hook off the forge while the row still holds its id.
-  await removeWebhook(repo, repo.connection).catch(() => undefined);
-  await prisma.$transaction(async (tx) => {
-    await dropRepositoriesFromTargets(tx, [id]);
-    await tx.ruleSuggestion.deleteMany({ where: { repositoryId: id, status: "pending" } });
-    await stripRepositoryEvidence(tx, req.workspaceId!, { id, host: repo.host, fullPath: repo.fullPath });
-    await tx.repository.delete({ where: { id } });
-  });
+  await deleteRepositories(req.workspaceId!, [repo]);
   res.status(204).end();
+}
+
+// Enable, disable or remove several repositories at once. Every id must be the
+// workspace's, or nothing changes. Database changes commit together; webhook
+// calls follow one repository at a time (as the single routes make them), and
+// a refused hook is reported for that repository rather than failing the rest.
+export async function bulkRepos(req: Request, res: Response) {
+  const { action, ids } = bulkReposSchema.parse(req.body);
+  const repos = await prisma.repository.findMany({
+    where: { id: { in: ids }, connection: { workspaceId: req.workspaceId! } },
+    include: { connection: { include: { workspace: { select: { reviewSettings: true } } } } },
+  });
+  if (repos.length !== ids.length) throw new HttpError(404, "Repository not found");
+
+  if (action === "remove") {
+    await deleteRepositories(req.workspaceId!, repos);
+    res.json({ results: ids.map((id) => ({ id })) });
+    return;
+  }
+
+  const enabled = action === "enable";
+  // As with a single toggle, a manual change overrides any access-loss marker,
+  // and turning off cancels in-flight jobs in the same commit.
+  await prisma.$transaction(async (tx) => {
+    await tx.repository.updateMany({ where: { id: { in: ids } }, data: { enabled, accessLostAt: null } });
+    if (!enabled) await cancelForDisabledRepositories(ids, DISABLED_REASON, tx);
+  });
+  const results = [];
+  for (const repo of repos) {
+    const updated = { ...repo, enabled };
+    if (enabled) {
+      results.push({ id: repo.id, webhook: await ensureWebhook(updated, repo.connection) });
+    } else {
+      await removeWebhook(updated, repo.connection);
+      results.push({ id: repo.id });
+    }
+  }
+  res.json({ results });
 }
 
 // The configuration a review of the default branch would run with right now,
