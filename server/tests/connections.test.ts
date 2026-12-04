@@ -570,7 +570,7 @@ describe("GitHub App installation", () => {
       .set("Cookie", cookie);
 
     expect(res.status).toBe(302);
-    expect(res.headers.location).toBe(`${env.CLIENT_ORIGIN}/repositories?tab=installation&connected=github`);
+    expect(res.headers.location).toBe(`${env.CLIENT_ORIGIN}/repositories?tab=connections&connected=github`);
     expect(await prisma.forgeConnection.findFirst({ where: { workspaceId } })).toMatchObject({
       provider: "github",
       kind: "github_app",
@@ -805,7 +805,7 @@ describe("GitLab OAuth", () => {
 
       const res = await callback(`code=abc&state=${state}`);
 
-      expect(res.headers.location).toBe(`${env.CLIENT_ORIGIN}/repositories?tab=installation&connected=gitlab`);
+      expect(res.headers.location).toBe(`${env.CLIENT_ORIGIN}/repositories?tab=connections&connected=gitlab`);
       const exchange = new URLSearchParams(calls[0]!.body);
       expect(Object.fromEntries(exchange)).toMatchObject({
         grant_type: "authorization_code",

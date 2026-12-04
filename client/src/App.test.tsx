@@ -21,7 +21,7 @@ describe("routing and auth", () => {
 
     expect(await screen.findByRole("heading", { name: "Overview" })).toBeInTheDocument()
     expect(await screen.findByRole("heading", { name: "Connect GitHub or GitLab" })).toBeInTheDocument()
-    expect(screen.getByRole("link", { name: "Connect a provider" })).toHaveAttribute("href", "/repositories?tab=installation")
+    expect(screen.getByRole("link", { name: "Connect a provider" })).toHaveAttribute("href", "/repositories?tab=connections")
   })
 
   it("redirects a logged-in user away from /login", async () => {

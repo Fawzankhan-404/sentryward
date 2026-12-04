@@ -18,6 +18,17 @@ export const reorderReposSchema = z.object({
     .refine((ids) => new Set(ids).size === ids.length, "Each repository may appear only once"),
 });
 
+// One action over several added repositories. Capped so a single request
+// cannot hold the forge (one webhook call per repository) for too long.
+export const bulkReposSchema = z.object({
+  action: z.enum(["enable", "disable", "remove"]),
+  ids: z
+    .array(z.uuid())
+    .min(1)
+    .max(100)
+    .transform((ids) => [...new Set(ids)]),
+});
+
 export const enableRepoSchema = z.object({
   connectionId: z.uuid(),
   externalId: z.string().min(1),

@@ -36,7 +36,7 @@ const WorkspacePage = lazy(() => import("@/pages/workspace/WorkspacePage").then(
 // bookmarks and GitHub returns already in flight, passing ?connected=/?error= on.
 function ConnectionsRedirect() {
   const params = new URLSearchParams(useLocation().search)
-  params.set("tab", "installation")
+  params.set("tab", "connections")
   return <Navigate to={`/repositories?${params}`} replace />
 }
 

@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useId, useMemo, useState, type ComponentType } from "react"
 import { useForm } from "react-hook-form"
 import { zodResolver } from "@hookform/resolvers/zod"
 import { useSearchParams } from "react-router"
-import { Loader2, Plug, Plus } from "lucide-react"
+import { Cloud, KeyRound, Loader2, Plug, Plus, Server } from "lucide-react"
 import { toast } from "sonner"
 import { z } from "zod"
 import { SearchableSelect } from "@/components/SearchableSelect"
@@ -17,7 +17,6 @@ import {
 import { ALL, matchesQuery, selectedLabel } from "@/lib/filters"
 import { Button } from "@/components/ui/button"
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
-import { Checkbox } from "@/components/ui/checkbox"
 import {
   Dialog,
   DialogClose,
@@ -40,18 +39,24 @@ import {
   useConnectToken,
   useConnections,
   useDeleteConnection,
-  useReorderConnections,
   type Connection,
   type ConnectionStatus,
   type TokenConnectInput,
 } from "@/features/forge/api"
 import { FORGE_KIND_OPTIONS, forgeKey } from "@/features/forge/forgeKind"
-import { ConnectionCard } from "@/features/forge/ConnectionCard"
+import { ConnectionsTable } from "@/features/forge/ConnectionsTable"
 import { ConnectionDetailsSheet } from "@/features/forge/ConnectionDetailsSheet"
-import { SortableGrid } from "@/features/forge/SortableGrid"
-import { isProvider, offersOAuth, PROVIDER_IDS, PROVIDERS, type TokenMethod } from "@/features/forge/providers"
+import {
+  isProvider,
+  offersOAuth,
+  PROVIDER_IDS,
+  PROVIDERS,
+  type HostingOption,
+  type TokenMethod,
+} from "@/features/forge/providers"
 import type { Provider } from "@/features/reviews/types"
-import { ApiError, apiWorkspace } from "@/lib/api"
+import { apiWorkspace } from "@/lib/api"
+import { cn } from "@/lib/utils"
 
 // The install (or OAuth sign-in) starts with a browser navigation, which cannot carry the
 // workspace header, so a team workspace goes in the query instead.
@@ -166,72 +171,55 @@ function TokenForm({
   )
 }
 
-function ConnectionGrid({
+function ConnectionList({
   connections,
   statuses,
-  reorderable,
+  canManage,
   onReconnect,
 }: {
   connections: Connection[]
   statuses: Record<string, ConnectionStatus | undefined>
-  reorderable: boolean
+  canManage: boolean
   onReconnect: (connection: Connection) => void
 }) {
-  const reorder = useReorderConnections()
   const [selected, setSelected] = useState<Connection | null>(null)
   const [removing, setRemoving] = useState<Connection | null>(null)
 
-  function onReorder(ids: string[]) {
-    reorder.mutate(ids, {
-      // A 409 says the list changed under the user, which a generic message would hide.
-      onError: (err) =>
-        toast.error(err instanceof ApiError && err.status === 409 ? err.message : "Could not save the new order"),
-    })
-  }
-
   return (
     <>
-      {connections.length ? (
-        <SortableGrid ids={connections.map((connection) => connection.id)} label="Connections" onReorder={onReorder}>
-          {connections.map((connection) => (
-            <ConnectionCard
-              key={connection.id}
-              connection={connection}
-              status={statuses[connection.id]}
-              reorderable={reorderable}
-              onDetails={() => setSelected(connection)}
-              onRemove={() => setRemoving(connection)}
-              onReconnect={() => onReconnect(connection)}
-            />
-          ))}
-        </SortableGrid>
-      ) : (
-        <Empty className="border border-dashed">
-          <EmptyHeader>
-            <EmptyDescription>No connections match your filters.</EmptyDescription>
-          </EmptyHeader>
-        </Empty>
-      )}
+      <ConnectionsTable
+        connections={connections}
+        statuses={statuses}
+        canManage={canManage}
+        onDetails={setSelected}
+        onRemove={setRemoving}
+        onReconnect={onReconnect}
+      />
       <ConnectionDetailsSheet connection={selected} onOpenChange={(open) => !open && setSelected(null)} />
       <RemoveConnectionDialog connection={removing} onOpenChange={(open) => !open && setRemoving(null)} />
     </>
   )
 }
 
-// The search and filters sit above the grid, so their state lives here and
-// the grid only shows what it is given.
+// Search and filters only earn their space once there are enough connections
+// to look through.
+const FILTER_THRESHOLD = 5
+
+// The search and filters sit above the table, so their state lives here and
+// the table only shows what it is given.
 function ConnectedAccounts({
   connections,
+  canManage,
   onAdd,
   onReconnect,
 }: {
   connections: Connection[]
+  canManage: boolean
   onAdd: () => void
   onReconnect: (connection: Connection) => void
 }) {
   const statuses = useConnectionStatuses(connections)
-  const { workspace } = useAuth()
-  const canManage = workspace?.role === "owner" || workspace?.role === "admin"
+  const showFilters = connections.length > FILTER_THRESHOLD
   const [query, setQuery] = useState("")
   const [forge, setForge] = useState(ALL)
   const [status, setStatus] = useState(ALL)
@@ -265,50 +253,53 @@ function ConnectedAccounts({
     { label: "Status", value: selectedLabel(status, STATUS_OPTIONS), onRemove: () => setStatus(ALL) },
   ].filter((filter): filter is ActiveFilter => filter.value !== null)
 
-  // The saved order is the whole list's, so a filtered subset cannot be reordered.
-  const narrowed = filtering || query.trim() !== ""
-  const reorderable = canManage && connections.length > 1 && !narrowed
+  // Hidden filters must not keep narrowing the list (e.g. after removing
+  // connections drops the count below the threshold).
+  const shown = showFilters ? filtered : connections
 
   return (
     <>
-      <FilterToolbar align="start">
-        <SearchInput label="Search connections" value={query} onChange={setQuery} />
-        <FilterPopover active={filtering} onClear={clearFilters} align="start">
-          <FilterSelect
-            id="connection-forge"
-            label="Forge"
-            allLabel="All forges"
-            value={forge}
-            onValueChange={setForge}
-            options={FORGE_KIND_OPTIONS}
-          />
-          <FilterSelect
-            id="connection-status"
-            label="Status"
-            allLabel="All statuses"
-            value={status}
-            onValueChange={setStatus}
-            options={STATUS_OPTIONS}
-          />
-        </FilterPopover>
-        <Button size="sm" onClick={onAdd}>
-          <Plus />
-          Add connection
-        </Button>
-        {/* Last, so applying a filter does not shift the controls. */}
-        <ActiveFilterChips filters={activeFilters} />
-      </FilterToolbar>
-      {canManage && connections.length > 1 && (
-        <p className="text-sm text-muted-foreground">
-          {narrowed ? "Clear search and filters to reorder." : "Drag cards by their handle to reorder them."}
-        </p>
+      {(showFilters || canManage) && (
+        <FilterToolbar align="start">
+          {showFilters && (
+            <>
+              <SearchInput label="Search connections" value={query} onChange={setQuery} />
+              <FilterPopover active={filtering} onClear={clearFilters} align="start">
+                <FilterSelect
+                  id="connection-forge"
+                  label="Forge"
+                  allLabel="All forges"
+                  value={forge}
+                  onValueChange={setForge}
+                  options={FORGE_KIND_OPTIONS}
+                />
+                <FilterSelect
+                  id="connection-status"
+                  label="Status"
+                  allLabel="All statuses"
+                  value={status}
+                  onValueChange={setStatus}
+                  options={STATUS_OPTIONS}
+                />
+              </FilterPopover>
+            </>
+          )}
+          {canManage && (
+            <Button size="sm" onClick={onAdd}>
+              <Plus />
+              Add connection
+            </Button>
+          )}
+          {/* Last, so applying a filter does not shift the controls. */}
+          {showFilters && <ActiveFilterChips filters={activeFilters} />}
+        </FilterToolbar>
       )}
-      <ConnectionGrid connections={filtered} statuses={statuses} reorderable={reorderable} onReconnect={onReconnect} />
+      <ConnectionList connections={shown} statuses={statuses} canManage={canManage} onReconnect={onReconnect} />
     </>
   )
 }
 
-// Rendered once beside the grid rather than inside a card's menu, which
+// Rendered once beside the table rather than inside a row's menu, which
 // unmounts its items (and any dialog in them) as soon as it closes.
 function RemoveConnectionDialog({
   connection,
@@ -367,6 +358,87 @@ function isSelfHosted(connection: Connection) {
   return cloud.type === "token" ? connection.host !== cloud.fixedHost : connection.kind !== "github_app"
 }
 
+function HostingCard({
+  name,
+  option,
+  icon: Icon,
+  checked,
+  onSelect,
+}: {
+  name: string
+  option: HostingOption
+  icon: ComponentType<{ className?: string }>
+  checked: boolean
+  onSelect: () => void
+}) {
+  const id = useId()
+  return (
+    <label
+      className={cn(
+        "relative flex cursor-pointer flex-col gap-1 rounded-lg border p-3 transition-colors hover:bg-muted/50",
+        "has-[:checked]:border-primary has-[:checked]:bg-primary/5",
+        "has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring",
+      )}
+    >
+      {/* A native radio, so arrow keys move between the cards. Labelled by the
+          title alone; the description is read as its description. */}
+      <input
+        type="radio"
+        name={name}
+        className="sr-only"
+        checked={checked}
+        onChange={onSelect}
+        aria-labelledby={`${id}-title`}
+        aria-describedby={`${id}-description`}
+      />
+      <span className="flex items-center gap-2 pr-5 text-sm font-medium" id={`${id}-title`}>
+        <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+        {option.label}
+      </span>
+      <span id={`${id}-description`} className="text-xs text-muted-foreground">
+        {option.description}
+      </span>
+      {checked && (
+        <span className="absolute top-3 right-3 flex size-4 items-center justify-center rounded-full bg-primary" aria-hidden>
+          <span className="size-1.5 rounded-full bg-primary-foreground" />
+        </span>
+      )}
+    </label>
+  )
+}
+
+// Cloud or self-hosted, as two cards that say what each means.
+function HostingChoice({
+  cloud,
+  selfHostedOption,
+  selfHosted,
+  onChange,
+}: {
+  cloud: HostingOption
+  selfHostedOption: HostingOption
+  selfHosted: boolean
+  onChange: (selfHosted: boolean) => void
+}) {
+  const id = useId()
+  return (
+    <div className="flex flex-col gap-3">
+      <span id={`${id}-label`} className="text-sm leading-snug font-medium">
+        Hosting
+      </span>
+      <div role="radiogroup" aria-labelledby={`${id}-label`} className="grid grid-cols-2 gap-2">
+        <HostingCard name={id} option={cloud} icon={Cloud} checked={!selfHosted} onSelect={() => onChange(false)} />
+        <HostingCard
+          name={id}
+          option={selfHostedOption}
+          icon={Server}
+          checked={selfHosted}
+          onSelect={() => onChange(true)}
+        />
+      </div>
+    </div>
+  )
+}
+
 function AddConnectionSheet({
   open,
   onOpenChange,
@@ -385,6 +457,9 @@ function AddConnectionSheet({
   const initialSelfHosted = reconnect ? isSelfHosted(reconnect) : false
   const [providerId, setProviderId] = useState<Provider>(initialProvider)
   const [selfHosted, setSelfHosted] = useState(initialSelfHosted)
+  // Where OAuth is offered it is the main action; the token form waits behind
+  // a link. A reconnect opens it, since the account may have used a token.
+  const [showToken, setShowToken] = useState(Boolean(reconnect))
 
   const provider = PROVIDERS[providerId]
   // The checkbox stays ticked across providers; one without a self-hosted
@@ -401,6 +476,7 @@ function AddConnectionSheet({
     if (!next) {
       setProviderId(initialProvider)
       setSelfHosted(initialSelfHosted)
+      setShowToken(Boolean(reconnect))
     }
     onOpenChange(next)
   }
@@ -433,14 +509,12 @@ function AddConnectionSheet({
               />
             </Field>
             {provider.hosting.selfHosted && (
-              <Field orientation="horizontal">
-                <Checkbox
-                  id="self-hosted"
-                  checked={selfHosted}
-                  onCheckedChange={(checked) => setSelfHosted(checked === true)}
-                />
-                <FieldLabel htmlFor="self-hosted">Self-hosted</FieldLabel>
-              </Field>
+              <HostingChoice
+                cloud={provider.hosting.cloud}
+                selfHostedOption={provider.hosting.selfHosted}
+                selfHosted={selfHosted}
+                onChange={setSelfHosted}
+              />
             )}
           </FieldGroup>
           <Separator />
@@ -462,18 +536,25 @@ function AddConnectionSheet({
                       <a href={installHref(oauth.startHref)}>Connect with {oauth.name}</a>
                     </Button>
                     <p className="text-sm text-muted-foreground">
-                      Signs in on {oauthHost}; comments are posted as the account that signs in. Or paste an access
-                      token instead:
+                      Signs in on {oauthHost}; comments are posted as the account that signs in.
                     </p>
+                    {!showToken && (
+                      <Button variant="link" className="h-auto self-start p-0" onClick={() => setShowToken(true)}>
+                        <KeyRound />
+                        Use an access token instead
+                      </Button>
+                    )}
                   </>
                 )}
-                <TokenForm
-                  key={`${providerId}-${hosting === provider.hosting.selfHosted}`}
-                  provider={providerId}
-                  method={method}
-                  initialHost={presetHost}
-                  onConnected={() => handleOpenChange(false)}
-                />
+                {(!oauth || showToken) && (
+                  <TokenForm
+                    key={`${providerId}-${hosting === provider.hosting.selfHosted}`}
+                    provider={providerId}
+                    method={method}
+                    initialHost={presetHost}
+                    onConnected={() => handleOpenChange(false)}
+                  />
+                )}
               </>
             )}
           </section>
@@ -483,9 +564,11 @@ function AddConnectionSheet({
   )
 }
 
-export function InstallationTab() {
+export function ConnectionsTab() {
   useReturnToast()
   const { data, isPending } = useConnections()
+  const { workspace } = useAuth()
+  const canManage = workspace?.role === "owner" || workspace?.role === "admin"
   const [adding, setAdding] = useState(false)
   // Kept after the sheet closes so its closing animation still shows the same
   // connection; replaced on the next open, which remounts the sheet by key.
@@ -509,9 +592,9 @@ export function InstallationTab() {
 
   if (isPending) {
     return (
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3" aria-busy="true">
+      <div className="flex flex-col gap-2" aria-busy="true">
         {[0, 1, 2].map((index) => (
-          <Skeleton key={index} className="h-44 rounded-xl" />
+          <Skeleton key={index} className="h-14 rounded-lg" />
         ))}
       </div>
     )
@@ -526,14 +609,20 @@ export function InstallationTab() {
               <Plug />
             </EmptyMedia>
             <EmptyTitle>No connections yet</EmptyTitle>
-            <EmptyDescription>Connect GitHub or GitLab to start reviewing.</EmptyDescription>
+            <EmptyDescription>
+              {canManage
+                ? "Connect GitHub or GitLab to start reviewing."
+                : "A workspace admin connects GitHub or GitLab to start reviewing."}
+            </EmptyDescription>
           </EmptyHeader>
-          <EmptyContent>
-            <Button onClick={() => openSheet(null)}>
-              <Plus />
-              Add connection
-            </Button>
-          </EmptyContent>
+          {canManage && (
+            <EmptyContent>
+              <Button onClick={() => openSheet(null)}>
+                <Plus />
+                Add connection
+              </Button>
+            </EmptyContent>
+          )}
         </Empty>
         {sheet}
       </div>
@@ -542,7 +631,12 @@ export function InstallationTab() {
 
   return (
     <div className="flex flex-1 flex-col gap-4">
-      <ConnectedAccounts connections={data.connections} onAdd={() => openSheet(null)} onReconnect={openSheet} />
+      <ConnectedAccounts
+        connections={data.connections}
+        canManage={canManage}
+        onAdd={() => openSheet(null)}
+        onReconnect={openSheet}
+      />
       {sheet}
     </div>
   )

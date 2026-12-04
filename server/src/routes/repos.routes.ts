@@ -1,6 +1,7 @@
 import { Router } from "express";
 import {
   addDirectory,
+  bulkRepos,
   deleteRepo,
   enableRepo,
   getRepoConfig,
@@ -26,6 +27,7 @@ reposRouter.get("/last-reviews", listLastReviews);
 reposRouter.post("/", requireWorkspaceRole("admin"), enableRepo);
 // Before the /:id routes, which would otherwise take "order" as an id.
 reposRouter.put("/order", requireWorkspaceRole("admin"), reorderRepos);
+reposRouter.post("/bulk", requireWorkspaceRole("admin"), bulkRepos);
 reposRouter.patch("/:id", requireWorkspaceRole("admin"), updateRepo);
 reposRouter.delete("/:id", requireWorkspaceRole("admin"), deleteRepo);
 // One folder per request (the path in the body, or the query for a delete),

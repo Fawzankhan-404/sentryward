@@ -74,10 +74,10 @@ export function ConnectionsPanel() {
                 label={PROVIDERS[id].label}
                 icon={PROVIDERS[id].icon}
                 connected={connectedForges.has(id)}
-                to="/repositories?tab=installation"
+                to="/repositories?tab=connections"
               />
             ))}
-            <AddTile to="/repositories?tab=installation" label="Add a Git connection" />
+            <AddTile to="/repositories?tab=connections" label="Add a Git connection" />
           </div>
         </div>
 
