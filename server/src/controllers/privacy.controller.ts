@@ -149,7 +149,12 @@ function auditWhere(
   if (query.provider) where.provider = query.provider;
   if (query.purpose) where.purpose = query.purpose;
   if (query.outcome) where.outcome = query.outcome;
-  if (query.from || query.to) where.createdAt = { ...(query.from ? { gte: query.from } : {}), ...(query.to ? { lte: query.to } : {}) };
+  if (query.from || query.to) {
+    where.createdAt = {
+      ...(query.from ? { gte: query.from } : {}),
+      ...(query.to ? (query.to.exclusive ? { lt: query.to.date } : { lte: query.to.date }) : {}),
+    };
+  }
   if (query.q) {
     where.OR = [
       { model: { contains: query.q, mode: "insensitive" } },

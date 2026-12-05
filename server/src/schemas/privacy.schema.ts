@@ -33,13 +33,66 @@ export const instanceSettingsSchema = privacyLayerSchema.extend({
   allowDirectMemberAdd: z.boolean().optional(),
 });
 
+const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function parseAuditDate(raw: string | Date, ctx: z.RefinementCtx): { date: Date; dateOnly: boolean } | null {
+  if (raw instanceof Date) {
+    if (Number.isNaN(raw.getTime())) {
+      ctx.addIssue({ code: "custom", message: "Invalid date" });
+      return null;
+    }
+    return { date: raw, dateOnly: false };
+  }
+  const trimmed = raw.trim();
+  const match = DATE_ONLY.exec(trimmed);
+  if (match) {
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const date = new Date(Date.UTC(year, month - 1, day));
+    if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
+      ctx.addIssue({ code: "custom", message: "Invalid date" });
+      return null;
+    }
+    return { date, dateOnly: true };
+  }
+  const date = trimmed ? new Date(trimmed) : new Date(NaN);
+  if (Number.isNaN(date.getTime())) {
+    ctx.addIssue({ code: "custom", message: "Invalid date" });
+    return null;
+  }
+  return { date, dateOnly: false };
+}
+
+const auditFromSchema = z
+  .union([z.string(), z.date()])
+  .transform((value, ctx) => {
+    const parsed = parseAuditDate(value, ctx);
+    if (!parsed) return z.NEVER;
+    return parsed.date;
+  });
+
+// A bare YYYY-MM-DD `to` covers the whole UTC day, so advance to the next UTC
+// midnight as an exclusive bound (matching sub-millisecond Postgres timestamps
+// up to 23:59:59.999999Z). Explicit timestamps keep exact `lte` filtering.
+const auditToSchema = z
+  .union([z.string(), z.date()])
+  .transform((value, ctx) => {
+    const parsed = parseAuditDate(value, ctx);
+    if (!parsed) return z.NEVER;
+    return parsed.dateOnly
+      ? { date: new Date(parsed.date.getTime() + DAY_MS), exclusive: true as const }
+      : { date: parsed.date, exclusive: false as const };
+  });
+
 const filters = {
   provider: z.enum(PROVIDERS).optional(),
   purpose: z.enum(["review", "walkthrough", "verify", "probe", "reply", "rule_suggest", "test"]).optional(),
   outcome: z.enum(["ok", "failed"]).optional(),
   q: z.string().trim().max(200).optional(),
-  from: z.coerce.date().optional(),
-  to: z.coerce.date().optional(),
+  from: auditFromSchema.optional(),
+  to: auditToSchema.optional(),
 };
 
 export const auditLogQuerySchema = z.object({

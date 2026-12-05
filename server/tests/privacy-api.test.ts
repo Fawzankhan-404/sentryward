@@ -276,4 +276,117 @@ describe("audit log", () => {
     expect(rows).toHaveLength(2);
     expect(rows[0]).toHaveProperty("host", "api.anthropic.com");
   });
+
+  it("includes the whole UTC day when `to` is a bare date, while keeping full timestamps exact", async () => {
+    const before = "2026-12-03T23:59:59.999Z";
+    const start = "2026-12-04T00:00:00.000Z";
+    const morning = "2026-12-04T09:00:00.000Z";
+    const midday = "2026-12-04T10:00:00.000Z";
+    const end = "2026-12-04T23:59:59.999Z";
+    const next = "2026-12-05T00:00:00.000Z";
+
+    for (const ts of [before, start, morning, midday, end, next]) {
+      await logEntry(teamId, { createdAt: new Date(ts) });
+    }
+
+    const expectedDay = [end, midday, morning, start];
+
+    const wsList = await request(app)
+      .get("/api/privacy/audit-log?from=2026-12-04&to=2026-12-04")
+      .set("Cookie", owner.cookie)
+      .set(...inWorkspace(teamId));
+    expect(wsList.status).toBe(200);
+    expect(wsList.body.total).toBe(4);
+    expect(wsList.body.entries.map((e: { createdAt: string }) => e.createdAt)).toEqual(expectedDay);
+
+    const wsExport = await request(app)
+      .get("/api/privacy/audit-log/export?format=json&from=2026-12-04&to=2026-12-04")
+      .set("Cookie", owner.cookie)
+      .set(...inWorkspace(teamId));
+    expect(wsExport.status).toBe(200);
+    expect(JSON.parse(wsExport.text).map((e: { createdAt: string }) => e.createdAt)).toEqual(expectedDay);
+
+    const wsCsvExport = await request(app)
+      .get("/api/privacy/audit-log/export?format=csv&from=2026-12-04&to=2026-12-04")
+      .set("Cookie", owner.cookie)
+      .set(...inWorkspace(teamId));
+    expect(wsCsvExport.status).toBe(200);
+    const [, ...csvRows] = wsCsvExport.text.trim().split("\r\n");
+    expect(csvRows.map((row) => row.split(",")[0])).toEqual(expectedDay);
+
+    const adminList = await request(app)
+      .get("/api/admin/audit-log?from=2026-12-04&to=2026-12-04")
+      .set("Cookie", admin.cookie);
+    expect(adminList.status).toBe(200);
+    expect(adminList.body.total).toBe(4);
+    expect(adminList.body.entries.map((e: { createdAt: string }) => e.createdAt)).toEqual(expectedDay);
+
+    const adminExport = await request(app)
+      .get("/api/admin/audit-log/export?format=json&from=2026-12-04&to=2026-12-04")
+      .set("Cookie", admin.cookie);
+    expect(adminExport.status).toBe(200);
+    expect(JSON.parse(adminExport.text).map((e: { createdAt: string }) => e.createdAt)).toEqual(expectedDay);
+
+    // Full ISO timestamps keep exact instant (inclusive lte) filtering.
+    const exactList = await request(app)
+      .get("/api/privacy/audit-log?from=2026-12-04&to=2026-12-04T09:00:00Z")
+      .set("Cookie", owner.cookie)
+      .set(...inWorkspace(teamId));
+    expect(exactList.status).toBe(200);
+    expect(exactList.body.entries.map((e: { createdAt: string }) => e.createdAt)).toEqual([morning, start]);
+
+    const exactExport = await request(app)
+      .get("/api/privacy/audit-log/export?format=json&from=2026-12-04&to=2026-12-04T09:00:00Z")
+      .set("Cookie", owner.cookie)
+      .set(...inWorkspace(teamId));
+    expect(exactExport.status).toBe(200);
+    expect(JSON.parse(exactExport.text).map((e: { createdAt: string }) => e.createdAt)).toEqual([morning, start]);
+
+    // An explicit midnight timestamp does not expand to the whole day.
+    const midnight = await request(app)
+      .get("/api/privacy/audit-log?from=2026-12-04T00:00:00Z&to=2026-12-04T00:00:00Z")
+      .set("Cookie", owner.cookie)
+      .set(...inWorkspace(teamId));
+    expect(midnight.status).toBe(200);
+    expect(midnight.body.entries.map((e: { createdAt: string }) => e.createdAt)).toEqual([start]);
+
+    // `to` alone as a bare date includes earlier days up to the end of that UTC day.
+    const toOnly = await request(app)
+      .get("/api/privacy/audit-log?to=2026-12-04")
+      .set("Cookie", owner.cookie)
+      .set(...inWorkspace(teamId));
+    expect(toOnly.status).toBe(200);
+    expect(toOnly.body.entries.map((e: { createdAt: string }) => e.createdAt)).toEqual([end, midday, morning, start, before]);
+
+    // Timestamp `from` combined with bare-date `to`, plus offset timestamps.
+    const mixed = await request(app)
+      .get("/api/privacy/audit-log?from=2026-12-04T10:00:00Z&to=2026-12-04")
+      .set("Cookie", owner.cookie)
+      .set(...inWorkspace(teamId));
+    expect(mixed.status).toBe(200);
+    expect(mixed.body.entries.map((e: { createdAt: string }) => e.createdAt)).toEqual([end, midday]);
+
+    const offsetTs = await request(app)
+      .get("/api/admin/audit-log?from=2026-12-04&to=2026-12-04T11:00:00%2B02:00")
+      .set("Cookie", admin.cookie);
+    expect(offsetTs.status).toBe(200);
+    expect(offsetTs.body.entries.map((e: { createdAt: string }) => e.createdAt)).toEqual([morning, start]);
+  });
+
+  it("rejects invalid audit log date filters", async () => {
+    for (const [query, field] of [
+      ["to=not-a-date", "to"],
+      ["to=2026-02-30", "to"],
+      ["from=2026-13-01", "from"],
+      ["to=", "to"],
+      ["to=2026-12-04&to=2026-12-05", "to"],
+    ] as const) {
+      const res = await request(app)
+        .get(`/api/privacy/audit-log?${query}`)
+        .set("Cookie", owner.cookie)
+        .set(...inWorkspace(teamId));
+      expect(res.status).toBe(400);
+      expect(res.body.errors).toHaveProperty(field);
+    }
+  });
 });

@@ -23,6 +23,10 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
 
 ### Fixed
 
+- Passing a bare date (such as `2026-12-04`) as `to` to the audit log list or
+  export endpoints now includes entries from that entire UTC day instead of
+  stopping at midnight `00:00:00Z`; full timestamps still match up to that
+  exact instant (#331).
 - The changed-files button on the review detail page now reads "1 file" for a one-file review instead of "1 files" (#332).
 - An empty per-purpose model (PR summary, verification, deep review
   specialist) said it would use the default model. It now names the model
