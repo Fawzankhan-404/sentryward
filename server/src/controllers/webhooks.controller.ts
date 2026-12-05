@@ -1,4 +1,5 @@
 import type { Request, Response } from "express";
+import { z } from "zod";
 import { env } from "../config/env.ts";
 import { HttpError } from "../lib/httpError.ts";
 import { prisma } from "../lib/prisma.ts";
@@ -105,13 +106,20 @@ export async function githubWebhook(req: Request, res: Response) {
   res.status(outcome.status ?? 202).json(outcome.body);
 }
 
+const uuid = z.uuid();
+
 // A hook Sentryward registered on one repository, for any forge.
 export async function repoWebhook(req: Request, res: Response) {
   const definition = providerFor(String(req.params.provider));
-  const repo = await prisma.repository.findUnique({
-    where: { id: String(req.params.repoId) },
-    include: { connection: true },
-  });
+  // Repository ids are Postgres uuid columns, so skip the lookup when the URL
+  // segment is not a UUID instead of letting Postgres fail with a 500.
+  const repoId = uuid.safeParse(req.params.repoId);
+  const repo = repoId.success
+    ? await prisma.repository.findUnique({
+        where: { id: repoId.data },
+        include: { connection: true },
+      })
+    : null;
   const secret = repo?.provider === req.params.provider ? webhookSecret(repo) : null;
   const raw = rawBody(req);
   const header = (name: string) => req.get(name);

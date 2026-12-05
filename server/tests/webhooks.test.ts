@@ -752,6 +752,21 @@ describe("POST /api/webhooks/github/:repoId", () => {
     expect(await prisma.reviewJob.count()).toBe(0);
   });
 
+  it("rejects a non-UUID repository id with the same 401 as an unknown repository", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const unknown = await sendRepo("00000000-0000-4000-8000-000000000000", "pull_request", repoPrEvent("opened"));
+      const malformed = await sendRepo("not-a-uuid", "pull_request", repoPrEvent("opened"));
+
+      expect(malformed.status).toBe(401);
+      expect(malformed.body).toEqual(unknown.body);
+      expect(malformed.body).toEqual({ message: "Invalid webhook credentials" });
+      expect(error).not.toHaveBeenCalled();
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   it("rejects a hook whose stored secret can no longer be decrypted", async () => {
     const repo = await githubTokenRepo();
     await prisma.repository.update({
@@ -821,6 +836,21 @@ describe("POST /api/webhooks/gitlab/:repoId", () => {
     const repo = await gitlabRepo();
     expect((await sendGitlab(repo.id, "Merge Request Hook", mrEvent("open"), "nope")).status).toBe(401);
     expect((await sendGitlab("00000000-0000-4000-8000-000000000000", "Merge Request Hook", mrEvent("open"))).status).toBe(401);
+  });
+
+  it("rejects a non-UUID repository id with the same 401 as an unknown repository", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const unknown = await sendGitlab("00000000-0000-4000-8000-000000000000", "Merge Request Hook", mrEvent("open"));
+      const malformed = await sendGitlab("not-a-uuid", "Merge Request Hook", mrEvent("open"));
+
+      expect(malformed.status).toBe(401);
+      expect(malformed.body).toEqual(unknown.body);
+      expect(malformed.body).toEqual({ message: "Invalid webhook credentials" });
+      expect(error).not.toHaveBeenCalled();
+    } finally {
+      error.mockRestore();
+    }
   });
 
   it("queues on open, and on update only when new commits arrived", async () => {

@@ -23,6 +23,9 @@ While Sentryward is pre-1.0, minor versions may include breaking changes.
 
 ### Fixed
 
+- Repository webhooks (`/api/webhooks/:provider/:repoId`) with a non-UUID
+  repository id now answer `401` like an unknown repository instead of failing
+  with `500` (#330).
 - The changed-files button on the review detail page now reads "1 file" for a one-file review instead of "1 files" (#332).
 - An empty per-purpose model (PR summary, verification, deep review
   specialist) said it would use the default model. It now names the model
